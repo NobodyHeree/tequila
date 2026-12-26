@@ -8,6 +8,7 @@ import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
+import { CREDIT, CREDIT_SHORT } from './credit'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -81,6 +82,9 @@ import type {
   ProcessKind,
   ProcessStatus,
   PromptStyle,
+  PsobenchDiagnostic,
+  PsobenchPresent,
+  PsobenchProgress,
   RuntimeProgress,
   SaveSource,
   SetupCheck,
@@ -537,7 +541,7 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
   const isGpuReset = /0x887a000[567]|gpu driver reset|device removed|dxgi_error_device_/i.test(raw)
   const isVramOrOom = !isPagefileOom && /out of vram/i.test(raw)
   const missingFixes = setupChecks.filter(isOwnFix)
-  const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && (!c.fix || c.id === 'gamefiles'))
+  const warnings = shownChecks().filter(c => (c.status === 'bad' || c.status === 'warn') && (!c.fix || c.id === 'gamefiles'))
 
   // The game stops on a file it lacks: which folder it looked in helps more than the assertion.
   const game = setupChecks.find(c => c.id === 'gamefiles')
@@ -4346,6 +4350,12 @@ let vodkaOptionsInit = false
 let vodkaImporting = false
 let vodkaReport: VodkaImportReport | null = null
 let vodkaError: string | null = null
+/** The shader test of psobench: what it found on this PC's card. One that passed is kept from one start of the
+ *  launcher to the next (`PSOBENCH_KEY`), for as long as the build and the card's driver stay the same. */
+let psobench: PsobenchDiagnostic | null = null
+let psobenchRunning = false
+let psobenchProgress: PsobenchProgress | null = null
+let psobenchError = ''
 
 async function refreshVodkaPreview(): Promise<void> {
   try {
@@ -4408,10 +4418,232 @@ async function refreshSetup(): Promise<void> {
   }
 }
 
+/** What `pcsetup::check_gpu` (Rust) says after the card and its memory when the card is not NVIDIA's: a general
+ *  caution, which knows nothing of this PC. */
+const GPU_CAUTION = /\.\s+TEQUILA is tuned[\s\S]*$/
+
+/** psobench built every shader it sent to the card. */
+function psobenchPassed(d: PsobenchDiagnostic | null): boolean {
+  return !!d && d.validated > 0 && d.failed === 0
+}
+
+/** psobench built every shader it sent to the card, and that card is the one this row names. */
+function psobenchValidated(check: SetupCheck): boolean {
+  return !!psobench && psobenchPassed(psobench) && check.detail.startsWith(psobench.adapter + ' · ')
+}
+
+const PSOBENCH_KEY = 'tequila.psobench'
+
+function forgetPsobench(): void {
+  try {
+    localStorage.removeItem(PSOBENCH_KEY)
+  } catch {
+    // No storage: nothing was kept.
+  }
+}
+
+/** Keeps the last diagnostic for the next start if it passed, with the build and the driver it stands for. One
+ *  that did not pass is not kept, and takes the place of the one that was. */
+function keepPsobench(): void {
+  if (!psobench || !psobenchPassed(psobench) || !psobench.driver) return forgetPsobench()
+  try {
+    localStorage.setItem(PSOBENCH_KEY, JSON.stringify(psobench))
+  } catch {
+    // No storage: the test is there to run again.
+  }
+}
+
+/** What an earlier start kept, taken for nothing more than it can be: a diagnostic that passed, with its build
+ *  and its driver. */
+function keptPsobench(): PsobenchDiagnostic | null {
+  try {
+    const kept: unknown = JSON.parse(localStorage.getItem(PSOBENCH_KEY) ?? 'null')
+    if (!kept || typeof kept !== 'object') return null
+    const d = kept as Record<string, unknown>
+    const text = (value: unknown): value is string => typeof value === 'string' && value !== ''
+    const count = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
+    if (!text(d.build) || !text(d.adapter) || !text(d.driver) || !text(d.shaderModel)) return null
+    if (!count(d.validated) || !count(d.skipped) || d.validated === 0 || d.total !== d.validated || d.failed !== 0) return null
+    return {
+      build: d.build,
+      adapter: d.adapter,
+      driver: d.driver,
+      shaderModel: d.shaderModel,
+      total: d.validated,
+      validated: d.validated,
+      failed: 0,
+      skipped: d.skipped,
+      failures: [],
+    }
+  } catch {
+    return null
+  }
+}
+
+/** At the start: the diagnostic an earlier start kept is shown again if it still stands, which it does for the
+ *  same build (the same shaders) and the same driver of the card it names. Otherwise it is forgotten, and the
+ *  card's row says again what it says of a card nobody tested. */
+async function restorePsobench(): Promise<void> {
+  const kept = keptPsobench()
+  if (!kept) return forgetPsobench()
+  let now: PsobenchPresent
+  try {
+    now = await invoke<PsobenchPresent>('psobench_context')
+  } catch {
+    return
+  }
+  if (kept.build !== now.build) return forgetPsobench()
+  // (No card told: nothing to hold it against, so it is neither shown nor forgotten.)
+  if (!now.cards.length) return
+  if (!now.cards.some(card => card.adapter === kept.adapter && card.driver === kept.driver)) return forgetPsobench()
+  if (psobench || psobenchRunning) return
+  psobench = kept
+  if (tab === 'Setup') renderPane()
+  updateSetupBadge()
+}
+
+/** The checks as the page shows them: the card's row loses its general caution once psobench has validated the card. */
+function shownChecks(): SetupCheck[] {
+  return setupChecks.map(check =>
+    check.id === 'gpu' && check.status === 'warn' && psobenchValidated(check)
+      ? { ...check, status: 'ok', detail: check.detail.replace(GPU_CAUTION, ''), fix: null }
+      : check,
+  )
+}
+
+const PSOBENCH_STEPS: Record<PsobenchProgress['step'], string> = {
+  import: 'Reading the shader sources…',
+  run: 'Building the pipelines on your graphics driver…',
+}
+
+/** What a pipeline the driver did not build ended as (`Status` of psobench). */
+const PSOBENCH_FAILURES: Record<string, string> = {
+  refused: 'Refused by the driver',
+  lost: 'Graphics card lost',
+  crashed: 'Driver crashed',
+  hung: 'Driver hung',
+  setup: 'Not attempted',
+}
+
+/** How far the shader test is: its step, its count, and the width of its bar (none while there is no total). */
+function psobenchProgressView(): { step: PsobenchProgress['step']; count: string; percent: number | null } {
+  const p = psobenchProgress
+  const total = p?.total ?? 0
+  return {
+    step: p?.step ?? 'import',
+    count: p && total > 0 ? `${Math.min(p.done, total)} / ${total}` : '…',
+    percent: p && total > 0 ? Math.min(100, Math.round((p.done / total) * 100)) : null,
+  }
+}
+
+function drawPsobenchProgress(): void {
+  const view = psobenchProgressView()
+  const label = el('psobench-label')
+  const count = el('psobench-count')
+  const track = el('psobench-track')
+  const fill = el('psobench-fill')
+  // (The words are written once per step: the page translates them where they stand.)
+  if (label && label.dataset.step !== view.step) {
+    label.dataset.step = view.step
+    label.textContent = PSOBENCH_STEPS[view.step]
+  }
+  if (count) count.textContent = view.count
+  if (track && fill) {
+    track.classList.toggle('indeterminate', view.percent == null)
+    fill.style.width = view.percent != null ? `${view.percent}%` : '34%'
+  }
+}
+
+async function runPsobench(): Promise<void> {
+  if (psobenchRunning) return
+  psobenchRunning = true
+  psobenchProgress = null
+  psobenchError = ''
+  if (tab === 'Setup') renderPane()
+  try {
+    psobench = await invoke<PsobenchDiagnostic>('run_psobench_diagnostic')
+    keepPsobench()
+  } catch (error) {
+    // No test took place. A diagnostic that passed still stands, and stays kept: the build and the driver are the
+    // same. One with failures goes, as the attempt may have cleared the report it points to.
+    if (!psobenchPassed(psobench)) psobench = null
+    psobenchError = String(error)
+  } finally {
+    psobenchRunning = false
+    psobenchProgress = null
+    if (tab === 'Setup') renderPane()
+    updateSetupBadge()
+  }
+}
+
+/** The shader test, below the card's row: its button, how far it is, and what it found. */
+function renderPsobenchRow(): string {
+  const d = psobench
+  const passed = psobenchPassed(d)
+  const dot = psobenchRunning ? 'live' : !d ? 'hollow' : passed ? 'ok' : 'warn'
+  const tone = psobenchRunning || !d ? 'info' : passed ? 'ok' : d.failed ? 'bad' : 'warn'
+  const tag = psobenchRunning ? 'Testing…' : !d ? 'Not tested' : passed ? 'Validated' : d.failed ? `${d.failed} shaders failed` : 'Nothing tested'
+  const blocked = psobenchRunning || gameRuns() || !!process?.active
+  const SHOWN = 5
+  const found = d
+    ? `<p class="runtime-detail psobench-result" data-state="${passed ? 'ok' : 'warn'}"><strong>${esc(`${d.validated}/${d.total} shaders validated on ${d.adapter}`)}</strong></p>
+       <p class="runtime-detail">${[
+         d.driver ? `<span>${esc(`Graphics driver ${d.driver}`)}</span>` : '',
+         `<span data-no-i18n>${esc(`Shader Model ${d.shaderModel}`)}</span>`,
+         d.skipped ? `<span>${esc(`${d.skipped} set aside before the card (not counted)`)}</span>` : '',
+       ]
+         .filter(Boolean)
+         .join(' · ')}</p>
+       ${d.failures
+         .slice(0, SHOWN)
+         .map(
+           f => `<p class="runtime-files-note"><span data-no-i18n>${esc(f.name)}</span> · <span>${esc(PSOBENCH_FAILURES[f.status] ?? f.status)}</span>${
+             f.message ? `<span data-no-i18n> · ${esc(f.message)}</span>` : ''
+           }</p>`,
+         )
+         .join('')}
+       ${d.failures.length > SHOWN ? `<p class="runtime-files-note">${esc(`${d.failures.length - SHOWN} more in the report (rapport.json)`)}</p>` : ''}`
+    : ''
+  // (A test at work has cleared the folder of the last one.)
+  const report =
+    d && d.failed > 0 && !psobenchRunning
+      ? `<button type="button" class="btn sm" data-action="psobench-report">${icons.folder}<span>Open the report</span></button>`
+      : ''
+  const view = psobenchProgressView()
+  const progress = psobenchRunning
+    ? `<div class="runtime-progress-slot">
+         <div class="runtime-progress-meta"><span id="psobench-label" data-step="${view.step}">${PSOBENCH_STEPS[view.step]}</span><span id="psobench-count" data-no-i18n>${view.count}</span></div>
+         <div class="progress-track${view.percent == null ? ' indeterminate' : ''}" id="psobench-track" role="progressbar" aria-label="Shader compatibility test progress">
+           <div class="progress-fill" id="psobench-fill" style="width:${view.percent ?? 34}%"></div>
+         </div>
+       </div>`
+    : ''
+  return `
+    <article class="runtime-row setup-row" data-status="${tone}">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <span class="dot ${dot}"></span>
+          <h2 class="runtime-title">Shader compatibility</h2>
+          <span class="runtime-tag setup-tag-${tone}">${esc(tag)}</span>
+        </div>
+        <p class="runtime-detail">psobench compiles the shaders and has your graphics driver build every Direct3D 12 pipeline, each in a process of its own. It takes a few minutes.</p>
+        ${found}
+        ${psobenchError ? `<p class="runtime-files-note">${esc(psobenchError)}</p>` : ''}
+      </div>
+      <div class="runtime-actions">
+        <button type="button" class="btn sm" data-action="psobench-run"${blocked ? ' disabled' : ''}>
+          ${psobenchRunning ? icons.refresh : icons.shaders}<span>${psobenchRunning ? 'Testing…' : 'Test shader compatibility (psobench)'}</span>
+        </button>
+        ${report}
+      </div>
+      ${progress}
+    </article>`
+}
+
 function updateSetupBadge(): void {
   const badge = el('nav-badge-setup')
   if (!badge) return
-  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn').length
+  const problems = shownChecks().filter(c => c.status === 'bad' || c.status === 'warn').length
   badge.hidden = problems === 0
   badge.textContent = String(problems)
 }
@@ -4697,11 +4929,12 @@ function renderVodkaMigration(): string {
 }
 
 function renderSetup(): string {
-  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
+  const shown = shownChecks()
+  const problems = shown.filter(c => c.status === 'bad' || c.status === 'warn')
   const fixable = setupChecks.filter(isOwnFix)
   const needsAdmin = fixable.some(c => c.admin)
-  const list = setupChecks.length
-    ? setupChecks.map(renderSetupRow).join('')
+  const list = shown.length
+    ? shown.map(check => renderSetupRow(check) + (check.id === 'gpu' ? renderPsobenchRow() : '')).join('')
     : `<div class="empty-state">${setupLoading ? 'Checking your PC…' : 'Press Recheck to check your PC.'}</div>`
   return `
     <div class="runtimes-stack">
@@ -5035,6 +5268,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
+    case 'psobench-run':
+      await runPsobench()
+      break
+    case 'psobench-report':
+      await invoke<void>('open_psobench_report')
+      break
     case 'setup-apply-all':
       await applyAllSetupFixes()
       break
@@ -5737,7 +5976,10 @@ let headerFitted = ''
  *
  *  A width is only true once no transition is running (`is-fitting` turns them off), and with the same width and the
  *  same words the header only ever gets denser. So it always settles: in 0.6.0-test.1 it went round the steps for
- *  ever on PCs with Windows' animation effects off, and its buttons moved away from under the mouse. */
+ *  ever on PCs with Windows' animation effects off, and its buttons moved away from under the mouse.
+ *
+ *  The credit beside the version goes first (`data-fit` other than 0), before anything gets denser: the header is
+ *  never tighter for it. */
 function fitHeader(): void {
   const nav = document.querySelector<HTMLElement>('.top-nav')
   if (!nav) return
@@ -5747,8 +5989,9 @@ function fitHeader(): void {
   if (same && fits()) return
   headerFitted = asked
   nav.classList.add('is-fitting')
-  for (let step = same ? Number(nav.dataset.dense ?? 0) : 0; step <= 4; step++) {
-    nav.dataset.dense = String(step)
+  for (let step = same ? Number(nav.dataset.fit ?? 0) : 0; step <= 5; step++) {
+    nav.dataset.fit = String(step)
+    nav.dataset.dense = String(Math.max(0, step - 1))
     if (fits()) break
   }
   nav.classList.remove('is-fitting')
@@ -5814,6 +6057,7 @@ function mountShell(): void {
           <button type="button" class="top-bmc-btn" data-action="open-link" data-link="bmc" title="Buy Me a Coffee — buymeacoffee.com/recompdev">
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
+          ${CREDIT_SHORT}
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
             <span class="rail-update-ver">v${esc(boot?.appVersion || packageVersion)}</span>
           </button>
@@ -5837,6 +6081,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${tequilaLogoUrl}" alt="Tequila" draggable="false" />
                     <span class="teq-hero-fallback">Tequila</span>
+                    ${CREDIT}
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
@@ -6001,6 +6246,10 @@ async function main(): Promise<void> {
       updateProgress = payload
       drawUpdateUi()
     }),
+    listen<PsobenchProgress>('psobench-progress', ({ payload }) => {
+      psobenchProgress = payload
+      if (tab === 'Setup') drawPsobenchProgress()
+    }),
     listen<DiscordRpcStatus>('discord-rpc-status', ({ payload }) => {
       discordStatus = payload
       updateDiscordStatusLine()
@@ -6027,6 +6276,7 @@ async function main(): Promise<void> {
   void refreshReady()
   void refreshSettings()
   void refreshBindings()
+  void restorePsobench()
   void loadPs5PresetValues()
   if (config.paths.larpExe) {
     whenIdle('runtimes', () => void refreshRuntimes(false))

@@ -374,6 +374,8 @@ fn check_pagefile(facts: &Facts) -> Check {
     }
 }
 
+// The page drops what follows the card and its memory once psobench has built every shader on that card
+// (`GPU_CAUTION` in main.ts): keep the caution a sentence of its own, begun with "TEQUILA is tuned".
 fn check_gpu(facts: &Facts) -> Check {
     let title = "Graphics card";
     if facts.gpu.is_empty() {

@@ -312,6 +312,44 @@ export interface SetupCheck {
   folder?: string | null
 }
 
+/** A pipeline the graphics driver did not build, as `src-tauri/src/psobench.rs` sends it. */
+export interface PsobenchFailure {
+  name: string
+  kind: string
+  /** `refused`, `lost`, `crashed`, `hung` or `setup`. */
+  status: string
+  ms: number | null
+  message: string | null
+}
+
+/** What psobench found of the shaders on this PC's graphics card. */
+export interface PsobenchDiagnostic {
+  /** The launcher's build, whose shaders these are. */
+  build: string
+  adapter: string
+  driver: string | null
+  shaderModel: string
+  /** Pipelines that went to the card: `validated` and `failed` together. */
+  total: number
+  validated: number
+  failed: number
+  /** Set aside before the card: neither validated nor failed. */
+  skipped: number
+  failures: PsobenchFailure[]
+}
+
+export interface PsobenchProgress {
+  step: 'import' | 'run'
+  done: number
+  total: number | null
+}
+
+/** The build and the graphics drivers of now (`psobench_context`): what a kept diagnostic is held against. */
+export interface PsobenchPresent {
+  build: string
+  cards: { adapter: string; driver: string }[]
+}
+
 export interface SaveSource {
   dataDir: string
   label: string

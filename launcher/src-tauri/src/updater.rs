@@ -590,7 +590,8 @@ fn update_shader_name(name: &str) -> bool {
 /// Relative path allowed to be extracted from a TEQUILA release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files. Of
 /// `native/`, only the release's own files: what a start made there from the game (`render.pack` and
-/// its like) stays, and `tequila.exe` makes it again where a new version asks for that.
+/// its like) stays, and `tequila.exe` makes it again where a new version asks for that. For the shader
+/// test of PC Setup (psobench.rs): the tool with its compiler, by name, and shader sources by their kind.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
@@ -625,6 +626,15 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         }
         ("scripts" | "licenses" | "docs", Some(_)) => Some(clean),
         ("native", Some(_)) => crate::native::SHIPPED.contains(&trimmed).then_some(clean),
+        (name, None) if crate::psobench::SHIPPED.contains(&name) => Some(clean),
+        (crate::psobench::SOURCES, Some(_)) => {
+            let below: Vec<&str> = clean.iter().skip(1).map(|part| part.to_str()).collect::<Option<_>>()?;
+            let (file, folders) = below.split_last()?;
+            (folders.len() <= crate::psobench::SOURCES_DEPTH
+                && folders.iter().all(|folder| crate::psobench::source_folder(folder))
+                && crate::psobench::source_file(file))
+            .then_some(clean)
+        }
         _ => None,
     }
 }
@@ -852,6 +862,52 @@ fn collect_retired_shaders(
     Ok(())
 }
 
+// The same for the shader sources of PC Setup's shader test (psobench.rs), which compiles and tests
+// every source it finds: one a release no longer has goes. Only what a release could have put there
+// is taken, so a file of the player's own stays.
+fn collect_retired_sources(
+    root: &Path,
+    relative: &Path,
+    incoming: &std::collections::HashSet<std::ffi::OsString>,
+    destinations: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let dir = root.join(crate::psobench::SOURCES).join(relative);
+    let metadata = match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Linked shader source directory {}",
+            dir.display()
+        );
+    }
+    ensure!(
+        metadata.is_dir(),
+        "Invalid shader source directory {}",
+        dir.display()
+    );
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let rel = relative.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if rel.components().count() <= crate::psobench::SOURCES_DEPTH {
+                collect_retired_sources(root, &rel, incoming, destinations)?;
+            }
+        } else if kind.is_file() && !incoming.contains(&rel.as_os_str().to_ascii_lowercase()) {
+            let path = Path::new(crate::psobench::SOURCES).join(&rel);
+            if path.to_str().and_then(allowed_release_entry).as_ref() == Some(&path) {
+                destinations.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extract validated payload entries from `archive_file` into `install_dir`.
 /// Returns any new `tequila-launcher.exe` bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `tequila.exe`) succeeds.
@@ -919,12 +975,15 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
     let mut new_shader_files = std::collections::HashSet::new();
+    let mut new_source_files = std::collections::HashSet::new();
     let mut destinations = Vec::new();
     for (rel, bytes) in &entries {
         destinations.push(rel.clone());
         if let Ok(inner) = rel.strip_prefix("shader-replace") {
             ensure!(!bytes.is_empty(), "Empty shader file {}", inner.display());
             new_shader_files.insert(inner.as_os_str().to_ascii_lowercase());
+        } else if let Ok(inner) = rel.strip_prefix(crate::psobench::SOURCES) {
+            new_source_files.insert(inner.as_os_str().to_ascii_lowercase());
         }
     }
     let retained = destinations.len();
@@ -943,6 +1002,9 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             &new_shader_files,
             &mut destinations,
         )?;
+    }
+    if !new_source_files.is_empty() {
+        collect_retired_sources(install_dir, Path::new(""), &new_source_files, &mut destinations)?;
     }
 
     // The journal names the launcher that must start for the update to count: the new
@@ -1060,6 +1122,88 @@ mod tests {
         }
         assert!(allowed_release_entry("shader-replace/other/0123456789abcdef.compute.dxil").is_none());
         assert!(allowed_release_entry("shader-replace/raw/x/0123456789abcdef.compute.dxil").is_none());
+    }
+
+    #[test]
+    fn the_shader_test_and_its_sources_are_allowed_and_nothing_beside_them() {
+        for entry in [
+            "psobench.exe",
+            "dxcompiler.dll",
+            "dxil.dll",
+            "psobench-shaders/replace/0123456789abcdef.compute.hlsl",
+            "psobench-shaders/replace/raw/0123456789abcdef.compute.hlsl",
+            "psobench-shaders/native-replace/packed_halves.hlsli",
+            "psobench-shaders\\native\\words.hlsli",
+            "psobench-shaders/top.hlsl",
+        ] {
+            assert!(allowed_release_entry(entry).is_some(), "{entry}");
+        }
+        for entry in [
+            "d3d12.dll",
+            "dxgi.dll",
+            "PSOBENCH.EXE",
+            "psobench/psobench.exe",
+            "native/dxil.dll",
+            "psobench-shaders",
+            "psobench-shaders/",
+            "psobench-shaders/psobench.exe",
+            "psobench-shaders/replace/a.hlsl.exe",
+            "psobench-shaders/replace/a.dxil",
+            "psobench-shaders/replace/A.hlsl",
+            "psobench-shaders/re place/a.hlsl",
+            "psobench-shaders/../tequila.exe",
+            "psobench-shaders/a/b/c/d/e.hlsl",
+        ] {
+            assert!(allowed_release_entry(entry).is_none(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn an_update_brings_the_shader_test_and_takes_away_sources_no_longer_shipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sources = root.join("psobench-shaders");
+        fs::create_dir_all(sources.join("replace/raw")).unwrap();
+        let stale = ["replace/1111111111111111.pixel.hlsl", "replace/raw/2222222222222222.compute.hlsl", "old.hlsli"];
+        for name in stale {
+            fs::write(sources.join(name), b"old").unwrap();
+        }
+        // (Nothing a release could have put there: it is the player's.)
+        let mine = ["replace/My Notes.txt", "replace/Mine.HLSL"];
+        for name in mine {
+            fs::write(sources.join(name), b"keep").unwrap();
+        }
+        fs::write(sources.join("replace/3333333333333333.compute.hlsl"), b"old").unwrap();
+        fs::write(root.join("psobench.exe"), b"old").unwrap();
+
+        let zip = root.join("release.zip");
+        let mut archive = zip::ZipWriter::new(File::create(&zip).unwrap());
+        let shipped = [
+            "psobench.exe",
+            "dxcompiler.dll",
+            "dxil.dll",
+            "psobench-shaders/replace/3333333333333333.compute.hlsl",
+            "psobench-shaders/replace/tiled_lighting.hlsli",
+            "psobench-shaders/native/4444444444444444.mesh.hlsl",
+        ];
+        for name in shipped {
+            archive.start_file(name, SimpleFileOptions::default()).unwrap();
+            archive.write_all(b"new").unwrap();
+        }
+        drop(archive.finish().unwrap());
+
+        apply_archive(File::open(zip).unwrap(), root).unwrap();
+        for name in shipped {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"new", "{name}");
+        }
+        assert!(stale.iter().all(|name| !sources.join(name).exists()));
+        assert!(mine.iter().all(|name| fs::read(sources.join(name)).unwrap() == b"keep"));
+
+        recover(root, None).unwrap();
+        assert!(stale.iter().all(|name| fs::read(sources.join(name)).unwrap() == b"old"));
+        assert_eq!(fs::read(root.join("psobench.exe")).unwrap(), b"old");
+        assert_eq!(fs::read(sources.join("replace/3333333333333333.compute.hlsl")).unwrap(), b"old");
+        assert!(!root.join("dxil.dll").exists() && !sources.join("native/4444444444444444.mesh.hlsl").exists());
     }
     #[test]
     fn latest_redirect_extracts_the_original_version_segment() {
@@ -1389,7 +1533,14 @@ mod tests {
             fs::write(root.join(name), bytes).unwrap();
         };
         let mine = ["native/render.pack", "native/render.pack.from", "native/tequila.exe", "native/prepared.txt", "mods/some.dll", "dlss/nvngx_dlss.dll", "ultrawide/uw-options.ini", "bindings.ini"];
-        let retired = ["dxil", "cbvs", "srvs", "tsrvs"].map(|ext| format!("shader-replace/7e39ed4b99383eeb.pixel.{ext}"));
+        // (A shader of no release: one that a package has is not retired, whichever branch made the package.)
+        let mut retired: Vec<String> = ["dxil", "cbvs", "srvs", "tsrvs"].map(|ext| format!("shader-replace/0000000000000000.pixel.{ext}")).into();
+        // A package with the shader test (-Psobench) takes away the sources an older one left.
+        let tested = ZipArchive::new(File::open(&zip).unwrap()).unwrap().file_names().any(|name| name.starts_with("psobench-shaders/"));
+        if tested {
+            retired.push("psobench-shaders/replace/0000000000000000.pixel.hlsl".into());
+        }
+        println!("the package has the shader test: {tested}");
         let shipped = crate::native::SHIPPED;
         for name in mine.into_iter().chain(retired.iter().map(String::as_str)).chain(shipped).chain(["tequila.exe"]) {
             put(name, b"old");
@@ -1406,6 +1557,7 @@ mod tests {
         }
         assert_eq!(left_out, ["tequila-launcher.exe"], "(that one is replaced on its own)");
         assert!(arrived > 400, "{arrived}");
+        println!("{arrived} files of the package arrived");
         assert!(retired.iter().all(|name| !root.join(name).exists()));
         assert!(mine.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
         recover(root, None).unwrap();

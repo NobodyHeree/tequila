@@ -6,11 +6,15 @@
  * hand, one stroke after the other, with SVG masks over the flat picture. With
  * reduced motion the flat logo stays still and only fades.
  *
+ * Under the logo, in each of the three, whose edition it is (credit.ts): with
+ * the solid logo it flies onto the credit of the page.
+ *
  * Any click or key ends it from the very first millisecond. It is gone at once
  * when a game starts or when the window is hidden.
  */
 
-import { playLogoFilm, type LogoFilm } from './logo3d'
+import { CREDIT } from './credit'
+import { FLIGHT_MS, flown, playLogoFilm, type LogoFilm } from './logo3d'
 
 /** Ends the running film at once; null when none is running. */
 let cut: (() => void) | null = null
@@ -37,7 +41,7 @@ function open(host: HTMLElement, logoUrl: string, backdropUrl?: string): void {
   splash.id = 'teq-splash'
   splash.className = 'teq-splash'
   splash.setAttribute('role', 'presentation')
-  splash.innerHTML = '<div class="teq-splash-skip">Click anywhere to skip</div>'
+  splash.innerHTML = `<div class="teq-splash-credit">${CREDIT}</div><div class="teq-splash-skip">Click anywhere to skip</div>`
 
   let film: LogoFilm | null = null
   let timer = 0
@@ -137,6 +141,7 @@ function open(host: HTMLElement, logoUrl: string, backdropUrl?: string): void {
       // The flat logo waits for the solid one instead of showing twice.
       if (goal) splash.dataset.land = goal.classList.contains('brand-logo-img') ? 'brand' : 'hero'
       splash.classList.add('is-landing')
+      accompany(splash, splash.dataset.land === 'hero' ? host.querySelector<HTMLElement>('.teq-hero-brand .teq-credit') : null)
     },
     onEnd() {
       delete splash.dataset.land
@@ -165,6 +170,30 @@ function restingLogo(host: HTMLElement): HTMLElement | null {
     if (box.width > 8 && box.bottom > 0 && box.top < window.innerHeight) return logo
   }
   return null
+}
+
+/**
+ * The credit under the solid logo goes with it. Where the logo lands on the
+ * first page, it flies onto the credit of that page, along the logo's own curve;
+ * anywhere else it has no place to go to, and fades.
+ */
+function accompany(splash: HTMLElement, onto: HTMLElement | null): void {
+  const credit = splash.querySelector<HTMLElement>('.teq-splash-credit .teq-credit')
+  if (!credit) return
+  const from = credit.getBoundingClientRect()
+  const to = onto?.getBoundingClientRect()
+  if (!to || to.width < 1 || from.width < 1) {
+    credit.animate({ opacity: [1, 0] }, { duration: FLIGHT_MS / 2, easing: 'ease-out', fill: 'forwards' })
+    return
+  }
+  // (Both are the same words in the same face: one size fits the other exactly.)
+  const STEPS = 24
+  const way = Array.from({ length: STEPS + 1 }, (_, step) => {
+    const at = flown(step / STEPS)
+    const size = Math.pow(to.width / from.width, at)
+    return { transform: `translate(${(to.left - from.left) * at}px, ${(to.top - from.top) * at}px) scale(${size})` }
+  })
+  credit.animate(way, { duration: FLIGHT_MS, fill: 'forwards' })
 }
 
 function scenery(backdropUrl?: string): string {

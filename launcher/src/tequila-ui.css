@@ -72,10 +72,48 @@
   height: 100%;
 }
 
-/* The flat logo waits for the solid one. */
-.teq-shell:has(> .teq-splash[data-land="hero"]) .teq-hero-logo,
+/* The flat logo waits for the solid one, and its credit for the film's. */
+.teq-shell:has(> .teq-splash[data-land="hero"]) :is(.teq-hero-logo, .teq-hero-brand .teq-credit),
 .teq-shell:has(> .teq-splash[data-land="brand"]) .brand-logo-img {
   opacity: 0;
+}
+
+/* Whose edition it is (credit.ts), under the logo of the film: it comes when
+   the camera has nearly settled, and flies with the logo onto the credit of the
+   page (splash.ts). The box follows the logo at rest in logo3d.ts: its middle at
+   42.5% of the height, 52% of the width wide or 46% of the height high. The
+   studio is dark in every theme, so the colours are the cover's own. */
+.teq-splash-credit {
+  position: absolute;
+  inset: calc(42.5% + min(12.82vw, 23vh) + clamp(12px, 2.4vh, 30px)) 0 auto;
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.teq-splash-credit .teq-credit {
+  color: rgb(255 255 255 / 0.66);
+  font-size: clamp(11px, 1.1vw, 20px);
+  transform-origin: 0 0;
+}
+
+.teq-splash.is-live .teq-splash-credit {
+  animation: teqFadeIn 0.6s ease 1.3s forwards;
+}
+
+/* Fallbacks: the flat picture stands in the middle, and leaves sooner */
+.teq-splash:is([data-mode="ink"], [data-mode="still"]) .teq-splash-credit {
+  top: calc(50% + min(138px, 15.28vw) + clamp(12px, 2.4vh, 30px));
+}
+
+.teq-splash[data-mode="ink"] .teq-splash-credit {
+  animation: teqFadeIn 0.5s ease 1.25s forwards;
+}
+
+.teq-splash[data-mode="still"] .teq-splash-credit {
+  animation: teqFadeIn 0.4s ease 0.2s forwards;
 }
 
 .teq-splash-skip {
@@ -630,6 +668,51 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
 :root .top-ver-btn.has-update {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
   color: var(--fg);
+}
+
+/* Whose edition this is (credit.ts): small capitals beside the version, under
+   the logo of the first page, and under the one of the opening film. It is the
+   first thing the header gives up (fitHeader() in main.ts), so the tabs are
+   never tighter for it. */
+.teq-credit {
+  display: inline-flex;
+  flex: none;
+  align-items: baseline;
+  gap: 0.6em;
+  color: var(--text-3);
+  font: 600 9.5px/1 var(--font-display);
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.teq-credit b {
+  color: var(--accent-ink);
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+/* The alias stays as its owner writes it: a small x among the capitals. */
+.teq-credit .teq-alias {
+  text-transform: none;
+}
+
+:root[data-theme="sunset"] .teq-credit b,
+.teq-splash-credit .teq-credit b {
+  background: linear-gradient(90deg, #ffa8d6 0%, #ff74be 46%, #60a5fa 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 7px rgb(255 116 190 / 0.42));
+}
+
+.top-nav-right .teq-credit {
+  margin-right: 4px;
+}
+
+.top-nav[data-fit]:not([data-fit="0"]) .teq-credit {
+  display: none;
 }
 
 .win-controls {
@@ -1398,6 +1481,16 @@ input.range:hover::-webkit-slider-thumb {
   font: 400 clamp(64px, 12vh, 170px)/1.1 var(--font-script);
 }
 
+/* The credit under the logo grows with it. (Its box is its words: the film's
+   credit lands on it.) */
+.teq-hero-brand .teq-credit {
+  display: flex;
+  width: max-content;
+  margin-top: clamp(4px, 0.9vh, 12px);
+  color: color-mix(in srgb, var(--fg) 66%, transparent);
+  font-size: clamp(9.5px, 0.72vw, 13px);
+}
+
 .teq-hero-copy {
   min-width: 0;
 }
@@ -2122,6 +2215,23 @@ button.fact-item:hover {
 .setup-flags {
   color: var(--text-3);
   font: 450 12px/1.4 var(--font-sans);
+}
+
+/* PC Setup: what the shader test found, in one line */
+.psobench-result {
+  color: var(--fg);
+}
+
+.psobench-result strong {
+  font-weight: 650;
+}
+
+.psobench-result[data-state="ok"] {
+  color: var(--ok-ink);
+}
+
+.psobench-result[data-state="warn"] {
+  color: var(--warn-ink);
 }
 
 .runtime-progress-slot {

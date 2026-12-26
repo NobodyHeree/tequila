@@ -48,6 +48,14 @@ const SETTLED = 2
 const LEAVE = 2.3
 const LANDED = 2.9
 
+/** Milliseconds the logo flies from the middle to its place. */
+export const FLIGHT_MS = (LANDED - LEAVE) * 1000
+
+/** How far the logo is on its way after `x` (0 to 1) of that time: what goes with it follows the same curve. */
+export function flown(x: number): number {
+  return x * x * x * (x * (x * 6 - 15) + 10)
+}
+
 /* ------------------------------------------------------------------ solid */
 
 /**
@@ -864,7 +872,7 @@ export function playLogoFilm(canvas: HTMLCanvasElement, hooks: LogoFilmHooks): L
     const x = ramp(0, SETTLED, time)
     const settle = mix(x * x * (3 - 2 * x), 1 - Math.pow(1 - x, 3), 0.3)
     const leave = ramp(LEAVE, LANDED, time)
-    const fly = leave * leave * leave * (leave * (leave * 6 - 15) + 10)
+    const fly = flown(leave)
     const middle = Math.min((width * 0.52) / LOGO_W, (height * 0.46) / LOGO_H)
     pose.yaw = mix(-0.66, REST_YAW, settle)
     pose.pitch = mix(-0.045, REST_PITCH, smooth(0.1, 1, x))

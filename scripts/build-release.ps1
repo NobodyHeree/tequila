@@ -25,6 +25,13 @@ A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/
 "tequila pipeline-list <file> --carry --from <render.pipelines>". With it a player's first native session has
 them compiled before play; without it only those that need no list, and the first session stutters. It
 holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
+.PARAMETER Psobench
+The folder of psobench, the tool behind the shader test of the launcher's PC Setup page: psobench.exe, and
+the DirectX Shader Compiler it loads (dxcompiler.dll and dxil.dll, beside it or in tools\dxc\bin\x64, with
+the LICENSE-LLVM.txt, LICENSE-MS.txt and LICENSE-MIT.txt of their release beside them or in tools\dxc). With it the package
+holds the tool and the compiler beside the launcher and the HLSL sources of shaders\ in psobench-shaders\,
+and the test runs on a player's PC; without it the test's button says that psobench.exe is missing.
+Never built or downloaded here. Defaults to TEQUILA_PSOBENCH.
 .PARAMETER SkipBuild
 Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
@@ -41,6 +48,7 @@ param(
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
     [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
     [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
+    [string]$Psobench = $env:TEQUILA_PSOBENCH,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -232,6 +240,56 @@ $nativeFiles = [ordered]@{
     'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
     'native/tequila-native.exe' = Join-Path $nativeOutput 'tequila-native.exe'
     'native/D3D12/D3D12Core.dll' = $D3D12Core
+}
+
+# The shader test of the launcher's PC Setup page (launcher/src-tauri/src/psobench.rs): the tool, the
+# compiler it loads from its own folder, the licences of that compiler, and the sources it compiles,
+# as shader-replace\ holds compiled shaders only. Each name of the package with the file it is made
+# from. The launcher's updater takes exactly these (psobench.rs: SHIPPED, source_file, source_folder),
+# and the patterns below say the same: a name it would not let in must not be packaged.
+$psobenchTool = @('psobench.exe', 'dxcompiler.dll', 'dxil.dll')
+$psobenchSources = 'psobench-shaders'
+$sourceFolder = '^[a-z0-9_-]+(/[a-z0-9_-]+){0,2}$'
+$sourceFile = '^([a-z0-9_-]+/){0,3}[a-z0-9_-]+(\.[a-z0-9_-]+)*\.(hlsl|hlsli|h)$'
+$psobenchFiles = [ordered]@{}
+if ($Psobench) {
+    $Psobench = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Psobench)
+    $compiler = @($Psobench, (Join-Path $Psobench 'tools\dxc\bin\x64')) |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'dxcompiler.dll') -PathType Leaf } |
+        Select-Object -First 1
+    if (-not $compiler) { throw "No dxcompiler.dll in '$Psobench' or its tools\dxc\bin\x64 (-Psobench)." }
+    $psobenchFiles['psobench.exe'] = Join-Path $Psobench 'psobench.exe'
+    foreach ($name in 'dxcompiler.dll', 'dxil.dll') { $psobenchFiles[$name] = Join-Path $compiler $name }
+    # (Microsoft's release has them above bin\x64.)
+    $terms = @($compiler, [IO.Path]::GetFullPath((Join-Path $compiler '..\..'))) |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'LICENSE-LLVM.txt') -PathType Leaf } |
+        Select-Object -First 1
+    if (-not $terms) { $terms = $compiler }
+    foreach ($name in 'LLVM', 'MS', 'MIT') {
+        # (A copy of the release may spell the file LICENCE.)
+        $file = "LICENSE-$name.txt", "LICENCE-$name.txt" |
+            Where-Object { Test-Path -LiteralPath (Join-Path $terms $_) -PathType Leaf } |
+            Select-Object -First 1
+        $psobenchFiles["licenses/DXC-LICENSE-$name.txt"] = Join-Path $terms $(if ($file) { $file } else { "LICENSE-$name.txt" })
+    }
+    foreach ($name in $psobenchFiles.Keys) {
+        $path = $psobenchFiles[$name]
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            throw "Missing '$path'. -Psobench names the folder of psobench.exe, with the dxcompiler.dll and dxil.dll of a DirectX Shader Compiler release and its LICENSE-LLVM.txt, LICENSE-MS.txt and LICENSE-MIT.txt."
+        }
+    }
+    $shaderTree = Join-Path $repo 'shaders'
+    $found = Get-ChildItem -LiteralPath $shaderTree -File -Recurse |
+        Where-Object Extension -In '.hlsl', '.hlsli', '.h' |
+        Sort-Object FullName
+    foreach ($file in $found) {
+        $name = $file.FullName.Substring($shaderTree.Length + 1).Replace('\', '/')
+        if ($name -cnotmatch $sourceFile) {
+            throw "The launcher's updater would leave the shader source '$name' out: lowercase letters, digits, _ and - only, three folders deep at most."
+        }
+        $psobenchFiles["$psobenchSources/$name"] = $file.FullName
+    }
+    if (-not ($found | Where-Object Extension -EQ '.hlsl')) { throw "No shader sources found in '$shaderTree' (-Psobench)." }
 }
 
 if ($SkipBuild) {
@@ -447,10 +505,10 @@ $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
-$rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md') + $psobenchTool
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus)-LICENSE)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus)-LICENSE|DXC-LICENSE-(LLVM|MS|MIT))\.txt$'
     'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
@@ -478,7 +536,16 @@ if (Test-Path -LiteralPath $release) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Move '$($item.FullName)' out of the release folder before rebuilding."
         }
-        if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
+        if ($item.PSIsContainer -and $item.Name -eq $psobenchSources) {
+            # Folders in folders here: each by the pattern of its kind.
+            foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force -Recurse) {
+                $inner = $file.FullName.Substring($item.FullName.Length + 1).Replace('\', '/')
+                $known = if ($file.PSIsContainer) { $inner -cmatch $sourceFolder } else { $inner -cmatch $sourceFile }
+                if (-not $known -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw "Move '$($file.FullName)' out of the release folder before rebuilding."
+                }
+            }
+        } elseif ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
                 if ($item.Name -eq 'shader-replace' -and $file.Name -eq 'nvidia-od' -and
                     $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -571,13 +638,19 @@ try {
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
     }
+    foreach ($name in $psobenchFiles.Keys) {
+        $destination = Join-Path $payload $name
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+        Copy-Item -LiteralPath $psobenchFiles[$name] -Destination $destination
+    }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
     $entryNames = @('tequila.exe', 'tequila-launcher.exe') + @($nativeFiles.Keys) + @($copies.Keys) +
         @('licenses/D3D12-LICENSE.txt') +
-        @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
+        @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" }) +
+        @($psobenchFiles.Keys)
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {
@@ -613,6 +686,14 @@ try {
             finally { $stream.Dispose() }
             if ($actual -ne (Get-FileHash -LiteralPath $nativeFiles[$name] -Algorithm SHA256).Hash) {
                 throw "Zipped $name differs from its build output."
+            }
+        }
+        foreach ($name in $psobenchFiles.Keys) {
+            $stream = $entries[$name].Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($actual -ne (Get-FileHash -LiteralPath $psobenchFiles[$name] -Algorithm SHA256).Hash) {
+                throw "Zipped $name differs from the file it was made from."
             }
         }
         foreach ($name in @('tequila.exe', 'tequila-launcher.exe')) {
@@ -662,6 +743,13 @@ try {
         $deletes += 'RMDir /r "$INSTDIR\native\making"'
         $deletes += 'RMDir "$INSTDIR\native\D3D12"'
         $deletes += 'RMDir "$INSTDIR\native"'
+        # The folders of the shader sources, the deepest first. (What the shader test writes is not
+        # here: it works in the user's own data, psobench.rs.)
+        $sourceDirs = @($psobenchFiles.Keys | Where-Object { $_.StartsWith("$psobenchSources/") } | ForEach-Object {
+                $parts = $_.Split('/')
+                for ($depth = $parts.Count - 1; $depth -ge 1; $depth--) { $parts[0..($depth - 1)] -join '\' }
+            } | Select-Object -Unique | Sort-Object { $_.Split('\').Count }, { $_ } -Descending)
+        foreach ($dir in $sourceDirs) { $deletes += 'RMDir "$INSTDIR\' + $dir + '"' }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
             & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
@@ -710,4 +798,6 @@ if ($stalePins) {
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
 $listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' tequila.exe carries a list of pipelines.' } else { ' tequila.exe carries no list of pipelines (-PipelineList).' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote"
+$sourceCount = @($psobenchFiles.Keys | Where-Object { $_.StartsWith("$psobenchSources/") }).Count
+$psobenchNote = if ($Psobench) { " The shader test is packaged, with $sourceCount shader sources." } else { ' The shader test is not packaged (-Psobench).' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote$psobenchNote"

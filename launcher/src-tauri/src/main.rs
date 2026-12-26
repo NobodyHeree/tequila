@@ -27,6 +27,7 @@ mod process {
     include!("process.rs");
     mod tests_launch;
 }
+mod psobench;
 mod runtimes;
 mod saves;
 mod settings;
@@ -741,6 +742,7 @@ fn main() {
                 let state = window.state::<Launcher>();
                 state.discord.shutdown();
                 let _ = state.runner.stop();
+                psobench::stop();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -799,6 +801,9 @@ fn main() {
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,
+            psobench::run_psobench_diagnostic,
+            psobench::psobench_context,
+            psobench::open_psobench_report,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

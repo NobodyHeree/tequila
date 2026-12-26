@@ -63,6 +63,9 @@ Section "Install" SecInstall
 
   ; Copy only the release payload; never delete user-downloaded runtimes
   ; (dlss, fsr, streamline, D3D12, xess, mfg, mods, bindings.ini) on upgrade.
+  ; The shader sources of the launcher's shader test are the release's alone, and
+  ; every one found there is tested: none of an older release stays.
+  RMDir /r "$INSTDIR\psobench-shaders"
   File /r "${PAYLOAD}\*.*"
 
   ; Save install dir for future upgrades
