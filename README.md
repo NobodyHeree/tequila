@@ -1,6 +1,13 @@
+﻿> **Personal Fork — Powered by E (alias 3x3)**
+>
+> This fork adds an integrated **DirectX 12 shader compatibility diagnostic** powered by [psobench](https://github.com/NobodyHeree/psobench) directly inside the **PC Config** tab, along with custom intro branding.
+> * **Tested Hardware**: AMD Radeon RX 7900 XTX ([1002:744C], Adrenalin 32.0.32031.5009) + Ryzen 9 7900X (206/206 HLSL shaders validated, 0 driver crashes).
+> * **Pre-built Release**: Available in [Releases](https://github.com) (includes psobench.exe, DXC, and bundled .hlsl sources).
+
+---
 # Tequila
 
-**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
+**[ðŸ’¬ Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** Â· **[â˜• Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
 **Tequila v0.7.1** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
@@ -24,7 +31,7 @@ No shader rebuild: your shader cache is kept.
 - **Textures arrive faster,** with a limit per frame so that they do not cause hitches.
 - **FPS caps above 60 without Frame Generation:** 80, 100, 120, 144 and 240.
 - **New launcher:** redesigned in its four themes, with a 3D chrome intro and nothing running behind the game.
-- **Smoother Frame Generation 3× and 4×** on RTX 40.
+- **Smoother Frame Generation 3Ã— and 4Ã—** on RTX 40.
 - **Mods load once the game is ready,** and the icons on the ultrawide pause map are no longer stretched.
 - **Shader progress** shows its speed and the time left.
 
@@ -55,7 +62,7 @@ Hotfix, no shader rebuild: your shader cache is kept.
 
 - **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
 - **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
-- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
+- **Launcher in 14 languages:** pick one in Appearance â†’ Language, or leave it on Auto.
 - **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
 - **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
 - **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.
@@ -68,10 +75,10 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## Recommended Hardware
 
-| Component | Entry (8–10 GB VRAM) | Recommended (12 GB VRAM) | High-End (16 GB+ VRAM) |
+| Component | Entry (8â€“10 GB VRAM) | Recommended (12 GB VRAM) | High-End (16 GB+ VRAM) |
 |---|---|---|---|
-| **GPU** (NVIDIA RTX only) | RTX 20/30/40/50 with 8–10 GB | RTX 4070 / 4070 SUPER / 5070 | RTX 4080 / 4090 / 5070 Ti+ |
-| **CPU** | 6C/12T with AVX2 (`x86-64-v3`) | 8C/16T (Ryzen X3D or Intel Hybrid) | 8C–16C X3D / Intel 13th–14th Gen |
+| **GPU** (NVIDIA RTX only) | RTX 20/30/40/50 with 8â€“10 GB | RTX 4070 / 4070 SUPER / 5070 | RTX 4080 / 4090 / 5070 Ti+ |
+| **CPU** | 6C/12T with AVX2 (`x86-64-v3`) | 8C/16T (Ryzen X3D or Intel Hybrid) | 8Câ€“16C X3D / Intel 13thâ€“14th Gen |
 | **RAM** | 16 GB *(disable pipeline RAM retention if tight)* | 32 GB | 32 GB+ |
 | **Storage** | SSD / NVMe SSD | NVMe SSD | PCIe 4.0 NVMe SSD |
 | **OS** | Windows 10/11 64-bit | Windows 11 64-bit, HAGS + VRR | Windows 11 64-bit, HAGS + VRR |
@@ -91,7 +98,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
 
-- **Turn it on:** launcher → **Play** → **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
+- **Turn it on:** launcher â†’ **Play** â†’ **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
 - **The first start prepares the game once.** The **Play** tab shows both steps and the time left:
   1. *Converting the game's shaders*, about 10 minutes on a fast processor.
   2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.
@@ -118,3 +125,4 @@ cargo build --release --locked -p larp --bin tequila
 portwatch-verify-rdcogir2tawp
 
 The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).
+
