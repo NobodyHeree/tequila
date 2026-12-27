@@ -4255,14 +4255,12 @@ let vodkaOptionsInit = false
 let vodkaImporting = false
 let vodkaReport: VodkaImportReport | null = null
 let vodkaError: string | null = null
-<<<<<<< HEAD
 /** The shader test of psobench: what it found on this PC's card. One that passed is kept from one start of the
  *  launcher to the next (`PSOBENCH_KEY`), for as long as the build and the card's driver stay the same. */
 let psobench: PsobenchDiagnostic | null = null
 let psobenchRunning = false
 let psobenchProgress: PsobenchProgress | null = null
 let psobenchError = ''
-=======
 // Previous-install imports from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
 let tequilaPreview: TequilaInstallPreview | null = null
 let tequilaCustomDir: string | null = null
@@ -4305,7 +4303,6 @@ async function refreshTequilaPreview(): Promise<void> {
     tequilaError = String(error)
   }
 }
->>>>>>> upstream/main
 
 async function refreshVodkaPreview(): Promise<void> {
   try {
