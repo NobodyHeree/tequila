@@ -1,13 +1,4 @@
-﻿> **Personal Fork — Powered by E (alias 3x3)**
->
-> This fork adds an integrated **DirectX 12 shader compatibility diagnostic** powered by [`psobench`](https://github.com/NobodyHeree/psobench) directly inside the **PC Config** tab, along with custom intro branding.
-> * **Tested Hardware**: AMD Radeon RX 7900 XTX (`[1002:744C]`, Adrenalin `32.0.32031.5009`) + Ryzen 9 7900X (`206/206` HLSL shaders validated, 0 driver crashes).
-> * **Pre-built Release**: Available in [Releases](https://github.com/NobodyHeree/tequila/releases) (includes `psobench.exe`, DXC, and bundled `.hlsl` sources).
-
----
-> **Personal Fork — Powered by E (alias 3x3)**
->
-> This fork adds an integrated **DirectX 12 shader compatibility diagnostic** powered by [psobench](https://github.com/NobodyHeree/psobench) directly inside the **PC Config** tab, along with custom intro branding.
+﻿> This fork adds an integrated **DirectX 12 shader compatibility diagnostic** powered by [psobench](https://github.com/NobodyHeree/psobench) directly inside the **PC Config** tab, along with custom intro branding.
 > * **Tested Hardware**: AMD Radeon RX 7900 XTX ([1002:744C], Adrenalin 32.0.32031.5009) + Ryzen 9 7900X (206/206 HLSL shaders validated, 0 driver crashes).
 > * **Pre-built Release**: Available in [Releases](https://github.com) (includes psobench.exe, DXC, and bundled .hlsl sources).
 
