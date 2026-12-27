@@ -20,9 +20,13 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
+// This fork is updated from its own releases and never from recompdev/tequila:
+// a release of theirs brings their launcher, and takes away what the fork adds.
+// The fork's tags are the version they are built on and then the edition, as in
+// v0.7.2-amd-edition.
 pub const REPO: &str = match option_env!("TEQUILA_UPDATE_REPO") {
     Some(r) => r,
-    None => "recompdev/tequila",
+    None => "NobodyHeree/tequila",
 };
 
 /// Where releases are published when `TEQUILA_UPDATE_REPO` is configured at build time.
@@ -130,12 +134,17 @@ impl PartialOrd for SemVer {
     }
 }
 
+// How the fork's tags end. It names the edition and is no pre-release:
+// v0.7.2-amd-edition is version 0.7.2, neither older nor newer than it.
+const EDITION: &str = "-amd-edition";
+
 fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
+    let stripped = stripped.strip_suffix(EDITION).unwrap_or(stripped);
     let (core, pre) = match stripped.split_once('-') {
         Some((c, p)) => (c, p.to_owned()),
         None => (stripped, String::new()),
@@ -1338,6 +1347,120 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer("0.2.0", "not-a-version"));
+    }
+
+    // The fork's own: where its updates come from, and how its tags read.
+    #[test]
+    fn updates_come_from_the_forks_releases_and_never_from_upstream() {
+        // A build may name another repository (TEQUILA_UPDATE_REPO). Nothing else does.
+        if option_env!("TEQUILA_UPDATE_REPO").is_some() {
+            return;
+        }
+        assert_eq!(REPO, "NobodyHeree/tequila");
+        assert_eq!(
+            Source::GitHub.latest_api(),
+            "https://api.github.com/repos/NobodyHeree/tequila/releases/latest"
+        );
+        assert_eq!(
+            Source::GitHub.latest_page(),
+            "https://github.com/NobodyHeree/tequila/releases/latest"
+        );
+        // An answer that ends at a release of upstream is refused, however new the release.
+        for theirs in ["recompdev/tequila", "skuza-oss/vodka"] {
+            let url = format!("https://github.com/{theirs}/releases/tag/v99.0.0");
+            let page: Response = http::Response::builder()
+                .url(Url::parse(&url).unwrap())
+                .body("")
+                .unwrap()
+                .into();
+            let refused = github_page_info(page).unwrap_err().to_string();
+            assert!(refused.contains("valid release tag"), "{theirs}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_tag_that_ends_in_the_edition_is_a_release_of_the_version_before_it() {
+        const TAG: &str = "v99.1.2-amd-edition";
+        let base = format!("https://github.com/{REPO}/releases");
+        let (zip, sums) = (
+            format!("{base}/download/{TAG}/{ASSET_NAME}"),
+            format!("{base}/download/{TAG}/{CHECKSUMS_NAME}"),
+        );
+
+        // As the API names the release...
+        let body = format!(
+            r#"{{"tag_name":"{TAG}","assets":[
+                {{"name":"{ASSET_NAME}","browser_download_url":"{zip}","size":42}},
+                {{"name":"{CHECKSUMS_NAME}","browser_download_url":"{sums}"}}
+            ]}}"#
+        );
+        let api = http::Response::builder().body(body).unwrap();
+        let named = check_response(Source::GitHub, api.into(), || {
+            panic!("unexpected release fallback")
+        })
+        .unwrap();
+        // ...and as /releases/latest leads to it once the API takes no more requests.
+        let limited = http::Response::builder().status(403).body("").unwrap();
+        let led = check_response(Source::GitHub, limited.into(), || {
+            Ok(page_response(200, &format!("tag/{TAG}")))
+        })
+        .unwrap();
+        for info in [named, led] {
+            assert!(info.update_available);
+            assert_eq!(info.latest_version, "99.1.2-amd-edition");
+            assert_eq!(info.release_name, TAG);
+            assert_eq!(info.asset_url.as_deref(), Some(zip.as_str()));
+            assert_eq!(info.checksums_url.as_deref(), Some(sums.as_str()));
+            assert!(allowed_update_url(&zip) && allowed_update_url(&sums));
+        }
+
+        // The repository's name is the fork's in any case, and the tag comes back as it is.
+        for path in ["NobodyHeree/tequila", "nobodyheree/Tequila"] {
+            let url = format!("https://github.com/{path}/releases/tag/v0.7.2-amd-edition");
+            assert_eq!(
+                github_release_tag("NobodyHeree/tequila", &Url::parse(&url).unwrap()),
+                Some("v0.7.2-amd-edition"),
+                "{path}"
+            );
+        }
+        // The edition is not a version by itself.
+        for tag in ["amd-edition", "v-amd-edition", "-amd-edition", "nightly-amd-edition"] {
+            let url = format!("https://github.com/o/p/releases/tag/{tag}");
+            assert_eq!(github_release_tag("o/p", &Url::parse(&url).unwrap()), None, "{tag}");
+            assert!(!is_newer("0.0.0", tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn the_edition_has_no_part_in_which_version_is_newer() {
+        for (installed, tag) in [
+            ("0.7.1", "v0.7.2-amd-edition"),
+            ("0.7.2", "v0.7.3-amd-edition"),
+            ("0.7.9", "0.7.10-amd-edition"),
+            ("0.7.2", "V1.0.0-amd-edition"),
+            // A pre-release is still older than its release, in the edition as outside it.
+            ("0.8.0-rc.1", "v0.8.0-amd-edition"),
+            ("0.8.0-rc.1-amd-edition", "v0.8.0"),
+        ] {
+            assert!(is_newer(installed, tag), "{installed} to {tag}");
+        }
+        let same = format!("v{CURRENT_VERSION}-amd-edition");
+        for (installed, tag) in [
+            // The release this launcher is of: it is not offered to itself.
+            (CURRENT_VERSION, same.as_str()),
+            ("0.7.2", "v0.7.2-amd-edition"),
+            ("0.7.2-amd-edition", "v0.7.2"),
+            ("0.7.2-amd-edition", "v0.7.2-amd-edition"),
+            ("0.8.0-rc.1", "v0.8.0-rc.1-amd-edition"),
+            // And nothing older is.
+            ("0.7.2", "v0.7.1-amd-edition"),
+            ("0.8.0", "v0.8.0-rc.1-amd-edition"),
+        ] {
+            assert!(!is_newer(installed, tag), "{installed} to {tag}");
+        }
+        // Another ending is a pre-release, as it was.
+        assert!(!is_newer("0.7.2", "v0.7.2-amd"));
+        assert!(is_newer("0.7.2-amd", "v0.7.2-amd-edition"));
     }
 
     // Run the exact updater replacement/launch path in a disposable directory.
