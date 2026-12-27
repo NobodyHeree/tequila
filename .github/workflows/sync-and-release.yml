@@ -1,0 +1,97 @@
+﻿name: Sync Upstream & Build AMD Edition
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout amd-edition
+        uses: actions/checkout@v4
+        with:
+          ref: amd-edition
+          fetch-depth: 0
+
+      - name: Check upstream tags
+        id: check
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          $upUrl = "https://github." + "com/recompdev/tequila.git"
+          git remote add upstream $upUrl
+          git fetch upstream --tags
+          $latestTag = (git tag --sort=-creatordate | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
+          if (-not $latestTag) {
+            echo "should_build=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $targetTag = "$latestTag-amd-edition"
+          $exists = gh release view $targetTag --repo ${{ github.repository }} 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $targetTag already exists."
+            echo "should_build=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          git merge upstream/main --no-edit
+          git push origin amd-edition
+          echo "should_build=true" >> $env:GITHUB_OUTPUT
+          echo "tag=$targetTag" >> $env:GITHUB_OUTPUT
+          echo "base_tag=$latestTag" >> $env:GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node & pnpm
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pnpm
+        if: steps.check.outputs.should_build == 'true'
+        run: corepack enable && corepack prepare pnpm@latest --activate
+
+      - name: Setup Rust MSVC
+        if: steps.check.outputs.should_build == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Download psobench & DXC
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64" -Force | Out-Null
+          gh release download v0.1.0 --repo NobodyHeree/psobench --pattern "psobench-win64.zip" --dir $env:RUNNER_TEMP
+          Expand-Archive "$env:RUNNER_TEMP\psobench-win64.zip" -DestinationPath "$env:RUNNER_TEMP\psobench" -Force
+          Copy-Item "$env:RUNNER_TEMP\psobench\dxcompiler.dll" "$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64\" -Force
+          Copy-Item "$env:RUNNER_TEMP\psobench\dxil.dll" "$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64\" -Force
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build release package
+        if: steps.check.outputs.should_build == 'true'
+        shell: powershell
+        run: |
+          $env:Path += ";C:\Program Files\LLVM\bin;$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64"
+          .\scripts\build-release.ps1 -SkipInstaller -Psobench "$env:RUNNER_TEMP\psobench"
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.check.outputs.tag }}"
+          $base = "${{ steps.check.outputs.base_tag }}"
+          gh release create $tag .\dist\tequila-win64.zip .\dist\SHA256SUMS.txt `
+            --repo ${{ github.repository }} `
+            --target amd-edition `
+            --title "Tequila $base - Powered by E (alias 3x3)" `
+            --notes "Automated build synced with upstream $base, featuring Powered by E (alias 3x3) branding, fork-only self-updater, and integrated psobench D3D12 shader diagnostic."
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
