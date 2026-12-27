@@ -1,4 +1,4 @@
-﻿import { invoke } from '@tauri-apps/api/core'
+import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -147,9 +147,9 @@ const TITLE_CASE: Values = {
   performance: 'Perf',
   'ultra quality': 'Ultra Quality (Experimental)',
   'ultra performance': 'Ultra Perf',
-  '2x': '2Ã—',
-  '3x': '3Ã—',
-  '4x': '4Ã—',
+  '2x': '2×',
+  '3x': '3×',
+  '4x': '4×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -194,10 +194,10 @@ let saveFlashText = ''
 let saveFlashTimer: number | undefined
 let ready = false
 let pathStates: Record<keyof Paths, PathCheckState> = {
-  gameDir: { state: 'missing', detail: 'Checkingâ€¦' },
-  larpExe: { state: 'missing', detail: 'Checkingâ€¦' },
-  dataDir: { state: 'missing', detail: 'Checkingâ€¦' },
-  cacheDir: { state: 'missing', detail: 'Checkingâ€¦' },
+  gameDir: { state: 'missing', detail: 'Checking…' },
+  larpExe: { state: 'missing', detail: 'Checking…' },
+  dataDir: { state: 'missing', detail: 'Checking…' },
+  cacheDir: { state: 'missing', detail: 'Checking…' },
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
 }
@@ -286,7 +286,7 @@ function formatTimestamp(at?: number): string {
 }
 
 function compactGpuName(gpu: string | null | undefined): string {
-  if (!gpu) return hardware ? 'No GPU reported' : 'Detectingâ€¦'
+  if (!gpu) return hardware ? 'No GPU reported' : 'Detecting…'
   return gpu
     .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
@@ -308,10 +308,10 @@ function isIntelGpu(): boolean {
 type NativeMfg = 'found' | 'missing' | 'streamline' | 'off'
 
 const nativeMfgTexts: Record<NativeMfg, string> = {
-  found: 'MFGUnlocker.dll found: with the native engine, an RTX 40 can make 3Ã— and 4Ã—.',
-  missing: 'MFGUnlocker.dll not found: with the native engine, an RTX 40 stays at 2Ã—.',
+  found: 'MFGUnlocker.dll found: with the native engine, an RTX 40 can make 3× and 4×.',
+  missing: 'MFGUnlocker.dll not found: with the native engine, an RTX 40 stays at 2×.',
   streamline: 'NVIDIA Streamline not found: MFGUnlocker.dll needs it.',
-  off: 'MFG-Unlocker is off: with the native engine, an RTX 40 stays at 2Ã—.',
+  off: 'MFG-Unlocker is off: with the native engine, an RTX 40 stays at 2×.',
 }
 
 /** That, or nothing where it is no question: the classic engine makes them without the file, an RTX 50 does by itself. */
@@ -330,9 +330,9 @@ function frameGenerationOptions(): SegmentedOption[] {
     segmentedTitleControls.frame_generation.map(opt =>
       opt.value === '3x' || opt.value === '4x' ? { ...opt, ...change } : opt,
     )
-  if (gen === 'fsr') return above2x({ disabled: true, title: 'FSR Frame Generation supports 2Ã— only.' })
+  if (gen === 'fsr') return above2x({ disabled: true, title: 'FSR Frame Generation supports 2× only.' })
   if (gen === 'xess' && !isIntelGpu()) {
-    return above2x({ disabled: true, title: 'Intel XeSS Frame Generation runs at 2Ã— on NVIDIA/AMD GPUs (3Ã—/4Ã— require Intel Arc).' })
+    return above2x({ disabled: true, title: 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).' })
   }
   const mfg = nativeMfg()
   return mfg ? above2x({ title: nativeMfgTexts[mfg] }) : segmentedTitleControls.frame_generation
@@ -601,7 +601,7 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
       }
     }
 
-    // All PC Setup fixes are already applied â€” only suggest settings not yet lowered.
+    // All PC Setup fixes are already applied — only suggest settings not yet lowered.
     const tips: string[] = []
     const tex = String(settingValue('texture_detail') ?? 'default').toLowerCase()
     if (tex === 'default' || tex === 'full' || tex === '0') tips.push('lower Texture Detail (-1 or -2)')
@@ -666,7 +666,7 @@ function updateSyncPill(): void {
   if (!pill) return
   if (savingCount > 0) {
     pill.classList.add('is-busy')
-    pill.innerHTML = `<span class="dot live"></span><span>Savingâ€¦</span>`
+    pill.innerHTML = `<span class="dot live"></span><span>Saving…</span>`
   } else if (saveFlashText) {
     pill.classList.remove('is-busy')
     pill.innerHTML = `<span class="dot ok"></span><span>${esc(saveFlashText)}</span>`
@@ -685,7 +685,7 @@ function saveConfig(flashLabel?: string): Promise<void> {
   const write = configQueue.then(() => invoke<void>('save_config', { config: snapshot }))
   configQueue = write
     .then(() => {
-      if (flashLabel) flashSaved(`Saved Â· ${flashLabel}`)
+      if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
     })
     .catch(error => setNotice(error, true))
     .finally(() => {
@@ -731,14 +731,14 @@ function flushSettingWrites(flashLabel?: string): Promise<boolean> {
   pendingSettingWrites = {}
 
   if (!config.paths.dataDir) {
-    setNotice('Configure Data Directory in Settings â†’ Game & Paths to save settings.ini.', true)
+    setNotice('Configure Data Directory in Settings → Game & Paths to save settings.ini.', true)
     return Promise.resolve(false)
   }
 
   const dataDir = config.paths.dataDir
   return queueSettingsWrite(async () => {
     values = await invoke<Values>('save_settings', { dataDir, changes: batch })
-    if (flashLabel) flashSaved(`Saved Â· ${flashLabel}`)
+    if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
   })
 }
 
@@ -944,7 +944,7 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? `TEQUILA v${boot?.appVersion ?? ''} Â· Quick settings save automatically and apply when the game starts.`
+        ? `TEQUILA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
         : 'Two steps: point TEQUILA at the game and at tequila.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
@@ -953,7 +953,7 @@ function getTopbarSubtitle(): string {
     case 'Runtimes': {
       const verified = standardRuntimes().filter(p => p.status === 'Verified').length
       return runtimesChecked
-        ? `${verified} / ${standardRuntimes().length} verified Â· SHA-256`
+        ? `${verified} / ${standardRuntimes().length} verified · SHA-256`
         : 'Standard and optional runtimes'
     }
     case 'Mods':
@@ -973,17 +973,17 @@ function updateTopbarLiveChip(): void {
     const label = el('topbar-live-label')
     if (label) {
       if (process.kind === 'play') {
-        const fpsPart = telemetry.fps != null ? ` Â· ${telemetry.fps.toFixed(0)} FPS` : ''
+        const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
         // (The first native start makes its files for some time before there is a game.)
         const making = preparationNow()
         label.textContent = nativeProgress
-          ? `${nativeProgress.title} Â· ${nativeProgress.indeterminate ? 'â€¦' : `${nativeProgress.percent}%`}`
+          ? `${nativeProgress.title} · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
           : making
             ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
             : process.message === NATIVE_STARTING ? NATIVE_STARTING : `${playingSince()}${fpsPart}`
       } else if (process.kind === 'shaders') {
         if (nativeProgress) {
-          label.textContent = `${nativeProgress.title} Â· ${nativeProgress.indeterminate ? 'â€¦' : `${nativeProgress.percent}%`}`
+          label.textContent = `${nativeProgress.title} · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
         } else {
           const pct =
             process.done != null && process.total != null && process.total > 0
@@ -992,13 +992,13 @@ function updateTopbarLiveChip(): void {
           label.textContent = `Shaders${pct}`
         }
       } else {
-        label.textContent = 'NV Profileâ€¦'
+        label.textContent = 'NV Profile…'
       }
     }
   } else if (runtimeBusy) {
     chip.hidden = false
     const label = el('topbar-live-label')
-    if (label) label.textContent = runtimeProgress?.message ? `Installing Â· ${runtimeProgress.message}` : 'Installing runtimesâ€¦'
+    if (label) label.textContent = runtimeProgress?.message ? `Installing · ${runtimeProgress.message}` : 'Installing runtimes…'
   } else {
     chip.hidden = true
   }
@@ -1051,36 +1051,36 @@ function updateChrome(): void {
     statusDot.className = 'dot'
     if (stopping) {
       statusDot.classList.add('warn')
-      statusText.textContent = 'Stoppingâ€¦'
+      statusText.textContent = 'Stopping…'
     } else if (process?.active) {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
         const making = preparationNow()
         statusText.textContent = nativeProgress
-          ? `Preparing Â· ${nativeProgress.indeterminate ? 'â€¦' : `${nativeProgress.percent}%`}`
-          : making ? `Preparing Â· ${making.percent}%` : playingSince()
+          ? `Preparing · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
+          : making ? `Preparing · ${making.percent}%` : playingSince()
       } else if (process.kind === 'shaders') {
         if (nativeProgress) {
-          statusText.textContent = `Preparing Â· ${nativeProgress.indeterminate ? 'â€¦' : `${nativeProgress.percent}%`}`
+          statusText.textContent = `Preparing · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
         } else {
           const pct =
             process.done != null && process.total != null && process.total > 0
-              ? ` Â· ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
+              ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
               : ''
           statusText.textContent = `Shaders${pct}`
         }
       } else {
-        statusText.textContent = 'NV Profileâ€¦'
+        statusText.textContent = 'NV Profile…'
       }
     } else if (starting) {
       statusDot.classList.add('live')
-      statusText.textContent = 'Startingâ€¦'
+      statusText.textContent = 'Starting…'
     } else if (updateInstalling) {
       statusDot.classList.add('live')
-      statusText.textContent = 'Updatingâ€¦'
+      statusText.textContent = 'Updating…'
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
-      statusText.textContent = 'Installingâ€¦'
+      statusText.textContent = 'Installing…'
     } else if (outsideGame) {
       statusDot.classList.add('live')
       statusText.textContent = 'Game running'
@@ -1108,10 +1108,10 @@ function updateChrome(): void {
     const isRunning = !!process?.active
     const label = isRunning
       ? stopping
-        ? process?.kind === 'play' ? 'Stoppingâ€¦' : 'Cancelingâ€¦'
+        ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
         : process?.kind === 'play' ? 'Stop' : 'Cancel'
       : starting
-        ? 'Startingâ€¦'
+        ? 'Starting…'
         : 'Play'
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
@@ -1151,7 +1151,7 @@ function updateChrome(): void {
 
 function formatChoiceLabel(value: string): string {
   if (TITLE_CASE[value]) return TITLE_CASE[value]
-  if (/^\d+x\d+$/.test(value)) return value.replace('x', 'Ã—')
+  if (/^\d+x\d+$/.test(value)) return value.replace('x', '×')
   return value.charAt(0).toUpperCase() + value.slice(1)
 }
 
@@ -1198,7 +1198,7 @@ function formatSliderReadout(
   const clamped = Number.isFinite(num) ? Math.min(30, Math.max(0, num)) : 15
   const gammaVal = (clamped * 0.0533 + 1.6).toFixed(2)
   return {
-    text: `${clamped} Â· ${gammaVal}Î³`,
+    text: `${clamped} · ${gammaVal}γ`,
     isDefault: false,
     index: clamped,
     min: 0,
@@ -1312,22 +1312,22 @@ function updateHeroLiveReadout(): void {
     effective.hidden = !runtime.told
     const asyncState = runtime.workers > 5 ? 'off (worker limit)' : runtime.async
     effective.textContent = [
-      'Workers ' + (runtime.workers || 'â€¦'),
+      'Workers ' + (runtime.workers || '…'),
       'Game async ' + asyncState,
       ...(runtime.direct ? ['ReBAR writes active'] : []),
       ...(runtime.ahead ? ['Submit ahead active'] : []),
       ...(runtime.cpuDetile ? ['CPU detiling requested'] : []),
-    ].join(' Â· ')
+    ].join(' · ')
   }
   const sinceEl = el('telemetry-since')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
-  if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : 'â€”'
+  if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : '—'
   if (fpsEl) {
-    fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : 'â€”'
+    fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
   if (msEl) {
-    msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : 'â€”'
+    msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : '—'
   }
 }
 
@@ -1355,19 +1355,19 @@ function updateShaderDrawer(): void {
 
   if (msgEl) {
     if (hasDeterminate) {
-      msgEl.textContent = `Translating shaders Â· ${done.toLocaleString()} / ${total.toLocaleString()}`
+      msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
       msgEl.textContent =
         config.launch.engine === 'native'
-          ? 'Checking game files and graphics cardâ€¦'
-          : 'Scanning game shader archives (~1â€“2 min on first pass)â€¦'
+          ? 'Checking game files and graphics card…'
+          : 'Scanning game shader archives (~1–2 min on first pass)…'
     } else {
       msgEl.textContent = process.message
     }
   }
   if (cancelBtn) cancelBtn.disabled = stopping
 
-  if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : 'â€¦'
+  if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
     track.classList.toggle('indeterminate', !hasDeterminate)
     fill.style.width = pct != null ? `${pct}%` : '34%'
@@ -1375,10 +1375,10 @@ function updateShaderDrawer(): void {
 
   if (cTrans) {
     cTrans.textContent =
-      done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : 'â€”'
+      done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'
   }
-  if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : 'â€”'
-  if (cPipes) cPipes.textContent = shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : 'â€”'
+  if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'
+  if (cPipes) cPipes.textContent = shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'
   if (cElapsed) {
     cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
   }
@@ -1410,7 +1410,7 @@ function updateNativePrepDrawer(): void {
     aboutEl.textContent = np.about || ''
     aboutEl.hidden = !np.about
   }
-  if (pctEl) pctEl.textContent = np.indeterminate ? 'â€¦' : `${np.percent}%`
+  if (pctEl) pctEl.textContent = np.indeterminate ? '…' : `${np.percent}%`
   if (track && fill) {
     track.classList.toggle('indeterminate', np.indeterminate)
     fill.style.width = np.indeterminate ? '34%' : `${Math.min(100, Math.max(0, np.percent))}%`
@@ -1422,7 +1422,7 @@ function updateNativePrepDrawer(): void {
   }
   if (playBtn) {
     playBtn.hidden = !np.canPlayNow
-    playBtn.textContent = nativeActionSent === 'play' ? 'Startingâ€¦' : np.playLabel || 'Play now'
+    playBtn.textContent = nativeActionSent === 'play' ? 'Starting…' : np.playLabel || 'Play now'
     playBtn.disabled = nativeActionSent !== null || stopping
   }
   if (playAboutEl) {
@@ -1506,8 +1506,8 @@ function renderMfgBannerOnPlay(): string {
             <span class="mfg-inline-sub">${
               enabled
                 ? usingDlssFg
-                  ? 'Active Â· DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready Â· unlocks DLSS Frame Gen (2Ã—â€“4Ã—) on RTX 20/30/40'
+                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
+                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
                 : 'Installed but turned off'
             }</span>
           </span>
@@ -1515,7 +1515,7 @@ function renderMfgBannerOnPlay(): string {
         <div class="mfg-inline-actions">
           ${
             !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2Ã—</button>`
+              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
               : ''
           }
           <label class="switch" title="Toggle built-in MFG-Unlocker">
@@ -1532,7 +1532,7 @@ function renderMfgBannerOnPlay(): string {
         <span class="dot warn"></span>
         <span>
           <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) â€” much cleaner than FSR FG.</span>
+          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
@@ -1622,9 +1622,9 @@ function renderQuickGraphicsInner(): string {
       ${row(
         'Frame generation',
         !fgOff && gen === 'xess' && !isIntelGpu()
-          ? 'Intel XeSS runs at 2Ã— on NVIDIA/AMD (3Ã—/4Ã— require Intel Arc).'
+          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
           : !fgOff && gen === 'fsr'
-            ? 'AMD FSR inserts 1 generated frame (2Ã—) on any GPU.'
+            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
             : mfg
               ? nativeMfgTexts[mfg]
               : 'Inserts generated frames between rendered ones.',
@@ -1639,7 +1639,7 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-item quick-item-engine">
         <div class="quick-copy">
           <span class="quick-label">Tequila Engine Optimizations</span>
-          <small class="quick-hint">Hybrid P/E-core scheduling Â· Zero-freeze RR Â· RAM PSO cache Â· Fat LTO AVX2</small>
+          <small class="quick-hint">Hybrid P/E-core scheduling · Zero-freeze RR · RAM PSO cache · Fat LTO AVX2</small>
         </div>
         <div class="quick-pair">
           <span class="teq-engine-badge"><span class="dot ok"></span>Active</span>
@@ -1660,13 +1660,13 @@ function updateQuickGraphics(): void {
 function renderFactsBarInner(): string {
   const gpuShort = compactGpuName(hardware?.gpu)
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
-  const gpuLine = vram ? `${gpuShort} Â· ${vram}` : gpuShort
+  const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
   const verifiedCount = standardRuntimes().filter(p => p.status === 'Verified').length
   const totalCount = standardRuntimes().length || 10
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
-    ? 'Checking runtimesâ€¦'
+    ? 'Checking runtimes…'
     : rtOk
       ? `${verifiedCount}/${totalCount} runtimes verified`
       : `${totalCount - verifiedCount} runtime${totalCount - verifiedCount === 1 ? '' : 's'} missing`
@@ -1705,15 +1705,15 @@ function renderPlay(): string {
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
-          <span class="live-stat-val" id="telemetry-fps">â€”</span>
+          <span class="live-stat-val" id="telemetry-fps">—</span>
         </div>
         <div class="live-stat">
           <span class="live-stat-label">Frame time</span>
-          <span class="live-stat-val" id="telemetry-ms">â€”</span>
+          <span class="live-stat-val" id="telemetry-ms">—</span>
         </div>
         <div class="live-stat">
           <span class="live-stat-label">Playing since</span>
-          <span class="live-stat-val" id="telemetry-since">â€”</span>
+          <span class="live-stat-val" id="telemetry-since">—</span>
         </div>
         <div class="live-runtime" id="telemetry-runtime" hidden></div>
       </section>
@@ -1722,10 +1722,10 @@ function renderPlay(): string {
             <div class="shader-drawer-title">
               <span class="dot live"></span>
               <span>Preparing Shaders</span>
-              <span class="shader-drawer-msg" id="shader-msg">Startingâ€¦</span>
+              <span class="shader-drawer-msg" id="shader-msg">Starting…</span>
             </div>
             <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">â€¦</span>
+              <span class="shader-pct" id="shader-pct">…</span>
               <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">Cancel</button>
             </div>
           </div>
@@ -1733,9 +1733,9 @@ function renderPlay(): string {
             <div class="progress-fill" id="shader-fill"></div>
           </div>
           <dl class="shader-counters">
-            <div class="shader-counter"><dt>Translated</dt><dd id="shader-c-translated">â€”</dd></div>
-            <div class="shader-counter"><dt>Cached</dt><dd id="shader-c-cached">â€”</dd></div>
-            <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">â€”</dd></div>
+            <div class="shader-counter"><dt>Translated</dt><dd id="shader-c-translated">—</dd></div>
+            <div class="shader-counter"><dt>Cached</dt><dd id="shader-c-cached">—</dd></div>
+            <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
         </div>
@@ -1744,10 +1744,10 @@ function renderPlay(): string {
             <div class="shader-drawer-title">
               <span class="dot live"></span>
               <span id="native-prep-title">Preparing the native version</span>
-              <span class="shader-drawer-msg" id="native-prep-step">Startingâ€¦</span>
+              <span class="shader-drawer-msg" id="native-prep-step">Starting…</span>
             </div>
             <div class="shader-drawer-right">
-              <span class="shader-pct" id="native-prep-pct">â€¦</span>
+              <span class="shader-pct" id="native-prep-pct">…</span>
               <button type="button" class="btn sm primary" id="native-prep-play" data-action="native-play-now">Play now</button>
               <button type="button" class="btn sm" id="native-prep-cancel" data-action="native-cancel">Cancel</button>
             </div>
@@ -1876,13 +1876,13 @@ function cpuProfileNotes(): string {
   } else if (id === 'auto') {
     detail = hardware
       ? hardware.cpuAuto.reason
-      : 'Detecting your CPUâ€¦'
+      : 'Detecting your CPU…'
   } else {
     const p = hardware?.cpuProfiles.find(profile => profile.id === id)
     detail = p ? `Applies ${describeCpuValues(p.workers, p.asyncCompute)}.` : ''
   }
   return `
-        <p class="setting-desc exp-note">Experimental â€” values are still being tuned with tester feedback. Switch back to Custom if anything gets worse.</p>
+        <p class="setting-desc exp-note">Experimental — values are still being tuned with tester feedback. Switch back to Custom if anything gets worse.</p>
         ${detail ? `<p class="setting-desc cpu-detect">${esc(detail)}</p>` : ''}`
 }
 
@@ -1902,7 +1902,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     const stack = dlssFgStackState()
     if (stack.checked) {
       if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified â€” unlocks native DLSS Frame Gen (2Ã—â€“4Ã—) on RTX 20/30/40.'
+        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
       } else {
         desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
         extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
@@ -1928,7 +1928,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         </div>
         <div class="path-input-group">
           <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="Auto Â· uses built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
+            value="${esc(strVal)}" placeholder="Auto · uses built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
           ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="Clear override" aria-label="Clear override">${icons.close}</button>` : ''}
           <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>Browse</span></button>
         </div>
@@ -2098,11 +2098,11 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2Ã— Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.
+            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.
           </p>
         </div>
         <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR 2Ã— Setup</button>
+          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR 2× Setup</button>
         </div>
       </div>`
   }
@@ -2113,7 +2113,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2Ã—â€“4Ã—) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
         </p>
       </div>
       <div class="callout-actions">
@@ -2169,14 +2169,14 @@ function formatKeyLabel(token: string): string {
     Mouse3: 'MMB',
     Mouse4: 'MB4',
     Mouse5: 'MB5',
-    WheelUp: 'Wheel â†‘',
-    WheelDown: 'Wheel â†“',
+    WheelUp: 'Wheel ↑',
+    WheelDown: 'Wheel ↓',
     CapsLock: 'Caps',
     Backspace: 'Bksp',
-    Left: 'â†',
-    Up: 'â†‘',
-    Right: 'â†’',
-    Down: 'â†“',
+    Left: '←',
+    Up: '↑',
+    Right: '→',
+    Down: '↓',
   }
   if (map[token]) return map[token]
   if (/^0x[0-9a-f]{2}$/i.test(token)) {
@@ -2373,19 +2373,19 @@ function getDiscordConfig(): DiscordRpcConfig {
 }
 
 function renderDiscordRpcStatusText(status?: DiscordRpcStatus): string {
-  if (!status) return 'Startingâ€¦'
+  if (!status) return 'Starting…'
   const parts: string[] = [status.message]
   if (status.details) {
-    parts.push(status.activityState ? `${status.details} â€” ${status.activityState}` : status.details)
+    parts.push(status.activityState ? `${status.details} — ${status.activityState}` : status.details)
   }
   if (status.gameRunning && status.telemetryAvailable) {
     const bits: string[] = []
     if (status.onMission) bits.push('Mission active')
     if (status.region) bits.push(status.region)
     if (status.coords) bits.push(`(${status.coords[0]}, ${status.coords[1]}, ${status.coords[2]})`)
-    if (bits.length) parts.push(`Live: ${bits.join(' Â· ')}`)
+    if (bits.length) parts.push(`Live: ${bits.join(' · ')}`)
   }
-  return parts.join(' â€¢ ')
+  return parts.join(' • ')
 }
 
 function renderDiscordRpcSection(): string {
@@ -2549,7 +2549,7 @@ function renderKeybindsTab(): string {
     </div>`
 
   if (bindingsLoading && !bindingsState) {
-    return `${launchControls}<div class="empty-state">Loading bindings.iniâ€¦</div>`
+    return `${launchControls}<div class="empty-state">Loading bindings.ini…</div>`
   }
   if (!bindingsState) {
     return `${launchControls}<div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
@@ -2570,7 +2570,7 @@ function renderKeybindsTab(): string {
             .map((token, idx) => {
               if (isCapturingHere && capturingBind?.index === idx) {
                 return `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">Press key / mouseâ€¦</span>
+                  <span class="kb-capture-prompt">Press key / mouse…</span>
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
                   <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
                 </span>`
@@ -2585,7 +2585,7 @@ function renderKeybindsTab(): string {
           const addCaptureHtml =
             isCapturingHere && capturingBind?.index === null
               ? `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">Press key / mouseâ€¦</span>
+                  <span class="kb-capture-prompt">Press key / mouse…</span>
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
                   <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
                 </span>`
@@ -2613,7 +2613,7 @@ function renderKeybindsTab(): string {
             <summary>
               <span class="card-head-left">
                 <span class="card-title">${esc(group.title)}</span>
-                <span class="card-subtitle">Hold Alt + mouse or use I/J/K/L for 360Â° minigames (hotwiring, lockpicking, fishing)</span>
+                <span class="card-subtitle">Hold Alt + mouse or use I/J/K/L for 360° minigames (hotwiring, lockpicking, fishing)</span>
               </span>
               <span class="chevron">${icons.chevron}</span>
             </summary>
@@ -2634,7 +2634,7 @@ function renderKeybindsTab(): string {
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
         <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ' (will be created on edit)'}</span>
-        <span class="kb-toolbar-hint">Click any binding to rebind with keyboard, mouse buttons (LMBâ€“MB5), or scroll wheel. Esc cancels capture.</span>
+        <span class="kb-toolbar-hint">Click any binding to rebind with keyboard, mouse buttons (LMB–MB5), or scroll wheel. Esc cancels capture.</span>
       </div>
       <button type="button" class="btn sm ghost" data-action="reload-bindings" title="Reload bindings.ini from disk">
         ${icons.refresh}<span>Reload</span>
@@ -2644,7 +2644,7 @@ function renderKeybindsTab(): string {
     <div class="callout">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure the game's in-game controller scheme (<strong>Pause â†’ Settings â†’ Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure the game's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
       </div>
     </div>
 
@@ -2814,22 +2814,22 @@ function renderKeybindsTab(): string {
 /** Whose work is in Tequila, in short: ATTRIBUTION.md, which comes with it, says all of it. The names stay as they are
  *  in every language. */
 const CREDITS: [string, string][] = [
-  ['Tequila', 'recompdev Â· Xmarc'],
-  ['Base, shader translator and launcher', 'VODKA (skuza-oss, â‰¤ v0.9.2)'],
-  ['Stability, Max Ray Tracing, DualSense audio', 'larp-more-better (â‰¤ v0.8.1)'],
-  ['Native PC renderer', 'Hustler (CoinTosser) Â· Darner (TrustNo1, v2026.12.23.01â€“24.04) Â· LarpSandwich Native (MochaMishu)'],
+  ['Tequila', 'recompdev · Xmarc'],
+  ['Base, shader translator and launcher', 'VODKA (skuza-oss, ≤ v0.9.2)'],
+  ['Stability, Max Ray Tracing, DualSense audio', 'larp-more-better (≤ v0.8.1)'],
+  ['Native PC renderer', 'Hustler (CoinTosser) · Darner (TrustNo1, v2026.12.23.01–24.04) · LarpSandwich Native (MochaMishu)'],
   ['Benchmark and test flights', 'VIrage (VIrage-bench)'],
   ['Mod loader and pipeline list', 'LarpCity (gamingwithhomie69, deebsy, SASKOMANDO, wh0am-i)'],
   ['Controller lights', 'PadLights (WaterFB)'],
-  ['Ultrawide', 'VI-Ultrawide (outcome) Â· moistman7'],
-  ['Performance, shadows, weather and fixes', 'Whiskey (nerofrizzy) Â· NEAT (clemthohere) Â· larp-weather-fix (sov87) Â· Beer (readmet3xt-lab) Â· DarlingLucia'],
+  ['Ultrawide', 'VI-Ultrawide (outcome) · moistman7'],
+  ['Performance, shadows, weather and fixes', 'Whiskey (nerofrizzy) · NEAT (clemthohere) · larp-weather-fix (sov87) · Beer (readmet3xt-lab) · DarlingLucia'],
   ['DualSense, Photo Mode, Discord, mod order', 'Ememas07'],
-  ['FPS caps, shader progress, launcher', 'CubanLegend Â· Katkat95'],
+  ['FPS caps, shader progress, launcher', 'CubanLegend · Katkat95'],
 ]
 
 function renderAbout(): string {
   const credits = CREDITS.map(
-    ([part, names]) => `<p class="about-credit"><strong>${part}</strong> Â· <span data-no-i18n>${esc(names)}</span></p>`,
+    ([part, names]) => `<p class="about-credit"><strong>${part}</strong> · <span data-no-i18n>${esc(names)}</span></p>`,
   ).join('')
   return `
       <div class="adv-section about-section" id="about-tequila">
@@ -2978,7 +2978,7 @@ function drawSettingsTabContent(): void {
       )
       if (!defs.length) return ''
       untestedCount += defs.length
-      return `<div class="adv-group-title">${esc(group)} Â· ${defs.length}</div>
+      return `<div class="adv-group-title">${esc(group)} · ${defs.length}</div>
         <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
     })
     .join('')
@@ -3005,7 +3005,7 @@ function drawSettingsTabContent(): void {
         <summary>
           <span class="card-head-left">
             <span class="card-title">Untested Title Graphics</span>
-            <span class="card-subtitle">${untestedCount} raw engine settings Â· host effect untested</span>
+            <span class="card-subtitle">${untestedCount} raw engine settings · host effect untested</span>
           </span>
           <span class="chevron">${icons.chevron}</span>
         </summary>
@@ -3018,14 +3018,14 @@ function drawSettingsTabContent(): void {
       <div class="search-wrap">
         <span class="search-icon">${icons.search}</span>
         <input type="text" class="input" id="setting-search" value="${esc(search)}"
-          placeholder="Filter advanced &amp; engine settingsâ€¦" autocomplete="off" spellcheck="false" aria-label="Filter advanced settings">
+          placeholder="Filter advanced &amp; engine settings…" autocomplete="off" spellcheck="false" aria-label="Filter advanced settings">
         <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
       </div>
       <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
         ${icons.refresh}<span>Reload INI</span>
       </button>
     </div>
-    ${sections || `<div class="empty-state">No advanced settings match â€œ${esc(search.trim())}â€.</div>`}`
+    ${sections || `<div class="empty-state">No advanced settings match “${esc(search.trim())}”.</div>`}`
 }
 
 function renderSettings(): string {
@@ -3173,7 +3173,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digestsâ€¦' : 'Configure tequila.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure tequila.exe first to inspect runtimes.'}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -3234,11 +3234,11 @@ function drawRuntimeProgress(): void {
         : update.bytes > 0
           ? formatBytes(update.bytes)
           : ''
-      if (labelEl) labelEl.textContent = sizeText ? `${update.message} Â· ${sizeText}` : update.message
+      if (labelEl) labelEl.textContent = sizeText ? `${update.message} · ${sizeText}` : update.message
 
       const hasTotal = update.total != null && update.total > 0
       const pct = hasTotal ? Math.min(100, Math.round((Math.min(update.bytes, update.total!) / update.total!) * 100)) : null
-      if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : 'â€¦'
+      if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
       if (track && fill) {
         track.classList.toggle('indeterminate', !hasTotal)
         fill.style.width = pct != null ? `${pct}%` : '34%'
@@ -3750,7 +3750,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       hasSettingsBackup = false
       await refreshSettings()
       if (previous) {
-        setNotice(`Data folder changed. Existing saves in "${previous}" were not moved â€” use PC Setup â†’ Import Saves if you want to copy them here.`)
+        setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
       }
     }
     if (key === 'bindings' || key === 'gameDir') {
@@ -3884,7 +3884,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
   try {
     const larpExe = config.paths.larpExe
     for (const id of ids) {
-      runtimeProgress = { id, message: `Installing ${id}â€¦`, bytes: 0, total: null }
+      runtimeProgress = { id, message: `Installing ${id}…`, bytes: 0, total: null }
       updateChrome()
       drawRuntimeProgress()
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
@@ -3929,7 +3929,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   runtimeLoading = false
   runtimeProgress = {
     id: id ?? (act === 'all' ? '' : act),
-    message: 'Preparingâ€¦',
+    message: 'Preparing…',
     bytes: 0,
     total: null,
   }
@@ -3972,14 +3972,14 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
   const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
   try {
     await open({
-      title: pkg ? `${pkg.title} â€” ${targetDir}` : `Runtime Directory â€” ${root}`,
+      title: pkg ? `${pkg.title} — ${targetDir}` : `Runtime Directory — ${root}`,
       directory: true,
       multiple: false,
       defaultPath: targetDir,
     })
   } catch {
     await open({
-      title: `Runtime Directory â€” ${root}`,
+      title: `Runtime Directory — ${root}`,
       directory: true,
       multiple: false,
       defaultPath: root,
@@ -3996,7 +3996,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
   // Each console has its preset: graphics quality back to the game's own for that
-  // console, Series S lighter, Series X with the finest textures (â†º restores).
+  // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
@@ -4143,7 +4143,7 @@ function applyBestPreset(): void {
     values.frame_generation = '2x'
     values.frame_generator = 'dlss'
     values.reflex = 'on'
-    void flushSettingWrites('DLSS Quality + DLSS FG 2Ã— + Reflex')
+    void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
   } else {
     pendingSettingWrites.upscaler = 'fsr'
     pendingSettingWrites.upscaler_mode = 'quality'
@@ -4153,7 +4153,7 @@ function applyBestPreset(): void {
     values.upscaler_mode = 'quality'
     values.frame_generation = '2x'
     values.frame_generator = 'fsr'
-    void flushSettingWrites('FSR Quality + FSR FG 2Ã—')
+    void flushSettingWrites('FSR Quality + FSR FG 2×')
   }
   refreshSettingsViewPreservingFocus()
 }
@@ -4377,7 +4377,7 @@ function psobenchPassed(d: PsobenchDiagnostic | null): boolean {
 
 /** psobench built every shader it sent to the card, and that card is the one this row names. */
 function psobenchValidated(check: SetupCheck): boolean {
-  return !!psobench && psobenchPassed(psobench) && check.detail.startsWith(psobench.adapter + ' Â· ')
+  return !!psobench && psobenchPassed(psobench) && check.detail.startsWith(psobench.adapter + ' · ')
 }
 
 const PSOBENCH_KEY = 'tequila.psobench'
@@ -4460,8 +4460,8 @@ function shownChecks(): SetupCheck[] {
 }
 
 const PSOBENCH_STEPS: Record<PsobenchProgress['step'], string> = {
-  import: 'Reading the shader sourcesâ€¦',
-  run: 'Building the pipelines on your graphics driverâ€¦',
+  import: 'Reading the shader sources…',
+  run: 'Building the pipelines on your graphics driver…',
 }
 
 /** What a pipeline the driver did not build ended as (`Status` of psobench). */
@@ -4479,7 +4479,7 @@ function psobenchProgressView(): { step: PsobenchProgress['step']; count: string
   const total = p?.total ?? 0
   return {
     step: p?.step ?? 'import',
-    count: p && total > 0 ? `${Math.min(p.done, total)} / ${total}` : 'â€¦',
+    count: p && total > 0 ? `${Math.min(p.done, total)} / ${total}` : '…',
     percent: p && total > 0 ? Math.min(100, Math.round((p.done / total) * 100)) : null,
   }
 }
@@ -4530,7 +4530,7 @@ function renderPsobenchRow(): string {
   const passed = psobenchPassed(d)
   const dot = psobenchRunning ? 'live' : !d ? 'hollow' : passed ? 'ok' : 'warn'
   const tone = psobenchRunning || !d ? 'info' : passed ? 'ok' : d.failed ? 'bad' : 'warn'
-  const tag = psobenchRunning ? 'Testingâ€¦' : !d ? 'Not tested' : passed ? 'Validated' : d.failed ? `${d.failed} shaders failed` : 'Nothing tested'
+  const tag = psobenchRunning ? 'Testing…' : !d ? 'Not tested' : passed ? 'Validated' : d.failed ? `${d.failed} shaders failed` : 'Nothing tested'
   const blocked = psobenchRunning || gameRuns() || !!process?.active
   const SHOWN = 5
   const found = d
@@ -4541,12 +4541,12 @@ function renderPsobenchRow(): string {
          d.skipped ? `<span>${esc(`${d.skipped} set aside before the card (not counted)`)}</span>` : '',
        ]
          .filter(Boolean)
-         .join(' Â· ')}</p>
+         .join(' · ')}</p>
        ${d.failures
          .slice(0, SHOWN)
          .map(
-           f => `<p class="runtime-files-note"><span data-no-i18n>${esc(f.name)}</span> Â· <span>${esc(PSOBENCH_FAILURES[f.status] ?? f.status)}</span>${
-             f.message ? `<span data-no-i18n> Â· ${esc(f.message)}</span>` : ''
+           f => `<p class="runtime-files-note"><span data-no-i18n>${esc(f.name)}</span> · <span>${esc(PSOBENCH_FAILURES[f.status] ?? f.status)}</span>${
+             f.message ? `<span data-no-i18n> · ${esc(f.message)}</span>` : ''
            }</p>`,
          )
          .join('')}
@@ -4580,7 +4580,7 @@ function renderPsobenchRow(): string {
       </div>
       <div class="runtime-actions">
         <button type="button" class="btn sm" data-action="psobench-run"${blocked ? ' disabled' : ''}>
-          ${psobenchRunning ? icons.refresh : icons.shaders}<span>${psobenchRunning ? 'Testingâ€¦' : 'Test shader compatibility (psobench)'}</span>
+          ${psobenchRunning ? icons.refresh : icons.shaders}<span>${psobenchRunning ? 'Testing…' : 'Test shader compatibility (psobench)'}</span>
         </button>
         ${report}
       </div>
@@ -4643,7 +4643,7 @@ function renderSetupRow(check: SetupCheck): string {
   const label = check.status === 'ok' ? 'OK' : check.status === 'bad' ? 'Fix needed' : check.status === 'warn' ? 'Recommended' : 'Info'
   const busy = setupBusy === check.id
   const result = setupResults[check.id]
-  const flags = [check.admin ? 'asks for admin' : '', check.reboot ? 'needs a restart' : ''].filter(Boolean).join(' Â· ')
+  const flags = [check.admin ? 'asks for admin' : '', check.reboot ? 'needs a restart' : ''].filter(Boolean).join(' · ')
   return `
     <article class="runtime-row setup-row" data-status="${esc(check.status)}">
       <div class="runtime-info">
@@ -4663,7 +4663,7 @@ function renderSetupRow(check: SetupCheck): string {
               <button type="button" class="btn sm ${check.folder ? '' : 'primary'}" data-pick="gameDir">${icons.folder}<span>${esc(check.fix)}</span></button>`
             : check.fix
             ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
-                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applyingâ€¦' : check.fix)}</span>
+                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applying…' : check.fix)}</span>
               </button>`
             : ''
         }
@@ -4698,7 +4698,7 @@ function renderNative(): string {
     <section class="card" aria-label="Native version">
       <article class="runtime-row">
         <div class="runtime-info">
-          <p class="runtime-detail">Made from your game: ${formatBytes(n.madeBytes)} Â· Pipelines: ${formatBytes(n.pipelineBytes)}${n.freeBytes == null ? '' : ` Â· Free: ${formatBytes(n.freeBytes)}`}</p>
+          <p class="runtime-detail">Made from your game: ${formatBytes(n.madeBytes)} · Pipelines: ${formatBytes(n.pipelineBytes)}${n.freeBytes == null ? '' : ` · Free: ${formatBytes(n.freeBytes)}`}</p>
           <p class="runtime-detail">${nativeAsked ? 'The next native start makes them again, which can take half an hour or more.' : 'Every native start uses these files. Saves and settings are not among them.'}</p>
           ${nativeResult ? `<p class="runtime-files-note">${esc(nativeResult)}</p>` : ''}
         </div>
@@ -4721,7 +4721,7 @@ function renderSaves(): string {
                   <h2 class="runtime-title">${esc(src.label)}</h2>
                   <span class="runtime-tag">${src.slots} save${src.slots === 1 ? '' : 's'}</span>
                 </div>
-                <p class="runtime-detail">${esc(src.dataDir)} Â· newest ${esc(when)}</p>
+                <p class="runtime-detail">${esc(src.dataDir)} · newest ${esc(when)}</p>
                 ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(setupResults['saves:' + src.dataDir])}</p>` : ''}
               </div>
               <div class="runtime-actions">
@@ -4732,7 +4732,7 @@ function renderSaves(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity savesâ€¦' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
+    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity saves…' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
@@ -4770,48 +4770,48 @@ function renderTequilaMigration(): string {
       (tequilaOptions.shaders && shadersAvail))
 
   const savesMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : savesAvail
-      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} Â· ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
+      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} · ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
       : p.sameDataDir
         ? 'Same profile folder'
         : 'No save files detected'
   const modsMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : modsAvail
-      ? `${p.modFiles} file${p.modFiles === 1 ? '' : 's'} (${formatBytes(p.modBytes)}) Â· mods, native/mods & VISE proxies`
+      ? `${p.modFiles} file${p.modFiles === 1 ? '' : 's'} (${formatBytes(p.modBytes)}) · mods, native/mods & VISE proxies`
       : p.sameInstallDir
         ? 'Same install folder'
         : 'No mods or VISE plugins detected'
   const settingsMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : settingsAvail
       ? `${p.settingsFiles} settings file${p.settingsFiles === 1 ? '' : 's'} (.ini / .json)`
       : p.sameDataDir
         ? 'Same profile folder'
         : 'No settings files detected'
   const bindingsMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : bindingsAvail
       ? 'bindings.ini detected'
       : p.sameDataDir
         ? 'Same profile folder'
         : 'No custom bindings.ini detected'
   const launchMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : configAvail
-      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} Â· keeps core binaries & theme`
+      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps core binaries & theme`
       : p.sameDataDir
         ? 'Same profile folder'
         : 'No launcher-config.json detected'
   const shadersMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : shadersAvail
       ? `${p.shaderSummary} (${p.shaderFiles} files)`
       : 'No compatible compiled shaders detected'
 
   const statusPill = !p
-    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanningâ€¦</span></span>`
+    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
     : p.sameDataDir && p.sameInstallDir && !shadersAvail
       ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same installation</span></span>`
       : p.found
@@ -4823,7 +4823,7 @@ function renderTequilaMigration(): string {
     : 'Pick your previous TEQUILA install folder (or %APPDATA%\\app.tequila.launcher) to import.'
 
   const bodyHtml = !p
-    ? `<div class="empty-state">Looking for a previous TEQUILA profileâ€¦</div>`
+    ? `<div class="empty-state">Looking for a previous TEQUILA profile…</div>`
     : p.sameDataDir && p.sameInstallDir && !shadersAvail
       ? `<div class="empty-state">The selected folder is already this TEQUILA installation. Pick your older TEQUILA folder instead.</div>`
       : !p.found
@@ -4876,11 +4876,11 @@ function renderTequilaMigration(): string {
           <div class="vodka-migrate-footer">
             <div class="vodka-safety-pill">
               <span class="dot ok"></span>
-              <span>Copy-only Â· Previous TEQUILA files are never modified Â· Automatic backup created before writing</span>
+              <span>Copy-only · Previous TEQUILA files are never modified · Automatic backup created before writing</span>
             </div>
             <button type="button" class="btn primary" data-action="tequila-import"${canImport ? '' : ' disabled'}>
               ${tequilaImporting ? icons.refresh : icons.download}
-              <span>${tequilaImporting ? 'Importingâ€¦' : 'Import Selected from TEQUILA'}</span>
+              <span>${tequilaImporting ? 'Importing…' : 'Import Selected from TEQUILA'}</span>
             </button>
           </div>`
 
@@ -4889,7 +4889,7 @@ function renderTequilaMigration(): string {
     : tequilaReport
       ? `<div class="vodka-report-banner is-ok">
           <strong>Imported ${tequilaReport.filesCopied} file${tequilaReport.filesCopied === 1 ? '' : 's'} from previous TEQUILA</strong>
-          <span>${esc(tequilaReport.importedSections.join(' Â· '))}</span>
+          <span>${esc(tequilaReport.importedSections.join(' · '))}</span>
           <small>Backup saved to: <code>${esc(tequilaReport.backupPath)}</code></small>
         </div>`
       : ''
@@ -4932,28 +4932,28 @@ function renderVodkaMigration(): string {
       (vodkaOptions.launcherOptions && configAvail))
 
   const savesMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : savesAvail
-      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} Â· ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
+      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} · ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
       : 'No save files detected'
   const settingsMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : settingsAvail
       ? 'settings.ini detected (graphics & engine overrides)'
       : 'No settings.ini detected'
   const bindingsMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : bindingsAvail
       ? `bindings.ini detected`
       : 'No custom bindings.ini detected'
   const launchMeta = !p
-    ? 'Scanningâ€¦'
+    ? 'Scanning…'
     : configAvail
-      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} Â· keeps tequila.exe & launcher theme`
+      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps tequila.exe & launcher theme`
       : 'No launcher-config.json detected'
 
   const statusPill = !p
-    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanningâ€¦</span></span>`
+    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
     : p.sameAsCurrent
       ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same as TEQUILA profile</span></span>`
       : p.found
@@ -4965,7 +4965,7 @@ function renderVodkaMigration(): string {
     : 'Pick your %APPDATA%\\app.skuza.vodka folder to import.'
 
   const bodyHtml = !p
-    ? `<div class="empty-state">Looking for an existing VODKA profileâ€¦</div>`
+    ? `<div class="empty-state">Looking for an existing VODKA profile…</div>`
     : p.sameAsCurrent
       ? `<div class="empty-state">The selected folder is already TEQUILA's own profile folder. Pick your VODKA folder instead (typically <code>%APPDATA%\\app.skuza.vodka</code>).</div>`
       : !p.found
@@ -5004,11 +5004,11 @@ function renderVodkaMigration(): string {
           <div class="vodka-migrate-footer">
             <div class="vodka-safety-pill">
               <span class="dot ok"></span>
-              <span>Copy-only Â· VODKA files are never modified Â· Automatic backup created before writing</span>
+              <span>Copy-only · VODKA files are never modified · Automatic backup created before writing</span>
             </div>
             <button type="button" class="btn primary" data-action="vodka-import"${canImport ? '' : ' disabled'}>
               ${vodkaImporting ? icons.refresh : icons.download}
-              <span>${vodkaImporting ? 'Importingâ€¦' : 'Import Selected from VODKA'}</span>
+              <span>${vodkaImporting ? 'Importing…' : 'Import Selected from VODKA'}</span>
             </button>
           </div>`
 
@@ -5017,7 +5017,7 @@ function renderVodkaMigration(): string {
     : vodkaReport
       ? `<div class="vodka-report-banner is-ok">
           <strong>Imported ${vodkaReport.filesCopied} file${vodkaReport.filesCopied === 1 ? '' : 's'} from VODKA</strong>
-          <span>${esc(vodkaReport.importedSections.join(' Â· '))}</span>
+          <span>${esc(vodkaReport.importedSections.join(' · '))}</span>
           <small>TEQUILA backup saved to: <code>${esc(vodkaReport.backupPath)}</code></small>
         </div>`
       : ''
@@ -5049,7 +5049,7 @@ function renderSetup(): string {
   const needsAdmin = fixable.some(c => c.admin)
   const list = shown.length
     ? shown.map(check => renderSetupRow(check) + (check.id === 'gpu' ? renderPsobenchRow() : '')).join('')
-    : `<div class="empty-state">${setupLoading ? 'Checking your PCâ€¦' : 'Press Recheck to check your PC.'}</div>`
+    : `<div class="empty-state">${setupLoading ? 'Checking your PC…' : 'Press Recheck to check your PC.'}</div>`
   return `
     <div class="runtimes-stack">
       <section class="runtimes-header-bar">
@@ -5058,7 +5058,7 @@ function renderSetup(): string {
             <span class="card-title">PC Setup</span>
             <span class="readiness-pill">
               <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
-              <span>${setupLoading ? 'Checkingâ€¦' : problems.length ? `${problems.length} to look at` : setupChecks.length ? 'All good' : 'Not checked'}</span>
+              <span>${setupLoading ? 'Checking…' : problems.length ? `${problems.length} to look at` : setupChecks.length ? 'All good' : 'Not checked'}</span>
             </span>
           </div>
           <div class="runtimes-dir"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
@@ -5539,15 +5539,15 @@ function drawUpdateUi(): void {
     railBtn.disabled = updateChecking || updateInstalling
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updatingâ€¦</span>`
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updating…</span>`
     } else if (updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">â€¦</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">…</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `TEQUILA v${updateInfo.latestVersion} is available â€” click to install`
+      railBtn.title = `TEQUILA v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span>`
-      railBtn.title = `TEQUILA v${version} â€” click to check for updates`
+      railBtn.title = `TEQUILA v${version} — click to check for updates`
     }
   }
 
@@ -5559,7 +5559,7 @@ function drawUpdateUi(): void {
 
   if (updateInstalling) {
     const p = updateProgress
-    const msg = p?.message || 'Preparing updateâ€¦'
+    const msg = p?.message || 'Preparing update…'
     const hasTotal = p?.total != null && p.total > 0
     const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
     const detail =
@@ -5582,13 +5582,13 @@ function drawUpdateUi(): void {
   }
 
   if (updateInfo?.updateAvailable) {
-    const sizeText = updateInfo.assetSize ? ` Â· ${formatBytes(updateInfo.assetSize)}` : ''
+    const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
     const busy = isBusyProcess() || runtimeBusy
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
           <strong>TEQUILA v${esc(updateInfo.latestVersion)} is available</strong>
-          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} Â· Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
+          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
@@ -5637,7 +5637,7 @@ async function installUpdate(): Promise<void> {
   }
   updateInstalling = true
   updateDismissed = false
-  updateProgress = { stage: 'checking', message: 'Starting updateâ€¦', bytes: 0, total: null }
+  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
   updateChrome()
   try {
     await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
@@ -6175,7 +6175,7 @@ function mountShell(): void {
     <div class="app-frame teq-shell" id="app-frame" data-tab="${tab}">
       <header class="top-nav" data-tauri-drag-region>
         <div class="top-nav-brand" data-tauri-drag-region>
-          <button type="button" class="brand-home" data-tab="Play" title="Tequila â€” Home">
+          <button type="button" class="brand-home" data-tab="Play" title="Tequila — Home">
             <img class="brand-logo-img" src="${tequilaLogoUrl}" alt="Tequila" draggable="false" />
             <span class="brand-logo-fallback">Tequila</span>
           </button>
@@ -6198,10 +6198,10 @@ function mountShell(): void {
         </nav>
 
         <div class="top-nav-right">
-          <button type="button" class="top-fluxer-btn" data-action="open-link" data-link="fluxer" title="Fluxer Community â€” fluxer.gg/bRXXJq3X">
+          <button type="button" class="top-fluxer-btn" data-action="open-link" data-link="fluxer" title="Fluxer Community — fluxer.gg/bRXXJq3X">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg><span>Fluxer</span>
           </button>
-          <button type="button" class="top-bmc-btn" data-action="open-link" data-link="bmc" title="Buy Me a Coffee â€” buymeacoffee.com/recompdev">
+          <button type="button" class="top-bmc-btn" data-action="open-link" data-link="bmc" title="Buy Me a Coffee — buymeacoffee.com/recompdev">
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
           ${CREDIT_SHORT}
@@ -6236,7 +6236,7 @@ function mountShell(): void {
                   </div>
                   <button type="button" class="hero-status-pill" data-action="rail-status" title="Open Console / Show details">
                     <span class="dot" id="rail-status-dot"></span>
-                    <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializingâ€¦</span>
+                    <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
                     <span class="live-chip" id="topbar-live-chip" hidden>
                       <span class="dot live"></span>
                       <span class="live-chip-label" id="topbar-live-label"></span>
