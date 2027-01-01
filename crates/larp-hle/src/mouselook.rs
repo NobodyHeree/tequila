@@ -38,6 +38,9 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
+/// Static `.bss` flags byte updated each frame at `+0x073D2B0` from `*CPhotoModeMgr == 2` (bit 5).
+const PHOTO_MODE_FLAGS: usize = 0x0a02_cf1c;
+const PHOTO_MODE_BIT: u8 = 0x20;
 const SYS_PAUSE: usize = 0x0744_6278;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
@@ -231,6 +234,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    larp_gpu::overlay::set_photo_mode_query(photo_mode);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -270,7 +274,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -935,7 +939,23 @@ fn register_raw_thread(hwnd: *mut std::ffi::c_void) -> bool {
 /// gathered while captured. Every message goes on to the window.
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
-    GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    if !hwnd.is_null() {
+        GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    }
+    if crate::modules::gameinput::truekeys() {
+        // Its first versions have the host send the mouse to the title's window;
+        // the later ones take it to a thread of their own, from there too.
+        // SAFETY: a plain query.
+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !hwnd.is_null() && foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
+            let already_owned = registered_raw_devices()
+                .is_some_and(|devs| devs.iter().any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x02));
+            if !already_owned {
+                register_raw(hwnd);
+            }
+        }
+        return;
+    }
     if !installed() || hwnd.is_null() || RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -1084,6 +1104,33 @@ pub fn radial_wheel_active() -> bool {
         }
         hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
     }
+}
+
+/// The title is paused, by its own flags or its pause menu, or shows its map, with somebody playing.
+///
+/// # Safety
+/// `base` is the mapped title image of [`BUILD`].
+pub(crate) unsafe fn paused(base: usize) -> bool {
+    // SAFETY: the image's data (the caller).
+    unsafe {
+        let byte = |rva: usize| *((base + rva) as *const u8);
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        map_active()
+            || [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE].iter().any(|&flag| byte(flag) != 0)
+            || hud_table(base).is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
+    }
+}
+
+/// Whether the title's Photo Mode is currently active (`*CPhotoModeMgr == 2`, bit 5 of `+0x0A02CF1C`).
+pub fn photo_mode() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the verified retail image of [`BUILD`].
+    unsafe { (((base + PHOTO_MODE_FLAGS) as *const u8).read_volatile() & PHOTO_MODE_BIT) != 0 }
 }
 
 /// Why the mouse is not the look's now, of the title's screens: frontend,
@@ -1329,6 +1376,11 @@ pub fn map_active() -> bool {
             recent,
         )
     }
+}
+
+/// The camera of the title's map while it is open and updating, else 0.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
 }
 
 fn forget_map() {
@@ -2147,6 +2199,17 @@ mod tests {
         assert_eq!(fresh.step(&MouseOwner::Unregistered, game, true, |_| true), OwnerAction::Yield);
         assert_eq!(fresh.step(&MouseOwner::Unregistered, 0, true, |_| true), OwnerAction::Yield);
         assert_eq!(fresh.step(&MouseOwner::Ours, 0, false, |_| true), OwnerAction::Keep);
+    }
+
+    /// A message without a window does not make the raw-input thread forget the
+    /// game's: without it the thread would end for good at the next overlay.
+    #[test]
+    fn a_message_without_a_window_keeps_the_game_window() {
+        use std::sync::atomic::Ordering;
+        let _serial = RAW_INPUT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = super::GAME_WINDOW.swap(0x1234, Ordering::Relaxed);
+        super::window_message(std::ptr::null_mut(), 0, 0);
+        assert_eq!(super::GAME_WINDOW.swap(before, Ordering::Relaxed), 0x1234);
     }
 
     /// The same with Windows' own registrations and windows.

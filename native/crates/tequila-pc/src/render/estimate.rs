@@ -179,6 +179,16 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 16 + 2) * 16;
 
+type Groups = (Part, [u32; 2], u32);
+
+const PLACE: Groups = (Part::Place, [8, 9], 1);
+const GATHER: Groups = (Part::Gather, [5, 90], 1);
+
+/// What follows where reflections find nothing. (They read a point's own surface, and none of those beside it.)
+fn behind_reflections(groups: [u32; 2]) -> [Groups; 3] {
+    [PLACE, GATHER, (Part::Reflect, groups, 1)]
+}
+
 struct Passes {
     signature: ID3D12RootSignature,
     parts: Vec<ID3D12PipelineState>,
@@ -355,6 +365,57 @@ impl Recorder {
         Some(Seen { slot, object, tex: self.r.textures.get(object)?, words })
     }
 
+    /// What a program reads as a 2D shader texture at an entry, if it `fits`.
+    /// Decodes the record and checks `fits` before resolving a descriptor slot.
+    ///
+    /// # Safety
+    /// As [`Self::seen`].
+    unsafe fn seen_read(&mut self, n: usize, roots: &Roots, (param, entry): Place, fits: &impl Fn(&Seen) -> bool) -> Option<Seen> {
+        let i = roots.table_at(param)?;
+        let record = self.slot_record(n, i, entry);
+        if record == 0 {
+            return None;
+        }
+        // SAFETY: the caller's: the record is bound now.
+        let says = unsafe { self.r.views.read(record)? };
+        let (object, words) = match says {
+            Says::Shader { resource, desc } => (resource.object, desc),
+            // (What a program writes is no texture it reads: its view is another kind.)
+            Says::Placed { unordered: false, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let address = self.r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                let object = self.r.textures.target_at(address).or_else(|| self.r.textures.copied_at(address))?;
+                (object, desc[..10].try_into().ok())
+            }
+            _ => return None,
+        };
+        let tex = self.r.textures.get(object)?;
+        if tex.title.volume() || !tex.view(words.as_ref(), false).is_some_and(|(w, _)| w[1] == 4) {
+            return None;
+        }
+        let mut seen = Seen { slot: 0, object, tex, words };
+        if !fits(&seen) {
+            return None;
+        }
+        // SAFETY: the caller's: the record is bound now.
+        seen.slot = unsafe { self.slot_of(n, i, entry) };
+        Some(seen)
+    }
+
+    // VK #5222. A published ring slot can still be named by earlier draws.
+    // Check candidate SRVs before taking a slot. Output UAVs keep the normal
+    // binding path because binding one can create its texture.
+    unsafe fn candidate(&mut self, n: usize, roots: &Roots, place: Place, fits: &impl Fn(&Seen) -> bool) -> Option<Seen> {
+        static CHECK: OnceLock<bool> = OnceLock::new();
+        // SAFETY: as for seen, the caller holds the bound records.
+        unsafe {
+            if *CHECK.get_or_init(|| crate::render::dlss_inputs::says("LARP_PC_ESTIMATE_CHECK_VIEW")) {
+                self.seen_read(n, roots, place, fits)
+            } else {
+                self.seen(n, roots, place).filter(fits)
+            }
+        }
+    }
+
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`.
     ///
     /// # Safety
@@ -364,11 +425,27 @@ impl Recorder {
         let views = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).filter(|(_, v)| v.shape == FLAT);
         for (_, v) in views {
             // SAFETY: the caller's.
-            if let Some(seen) = unsafe { self.seen(n, roots, (v.slot, v.entry)) }.filter(&fits) {
+            if let Some(seen) = unsafe { self.candidate(n, roots, (v.slot, v.entry), &fits) } {
                 return Some(seen);
             }
         }
         None
+    }
+
+    /// The first depth texture a program reads that `fits`. Darner 5ae6208e1d (#1228, GPL-3.0-or-later): on AMD cards a program may reach its textures
+    /// by their place in the heap instead of a register; there, where no register has one, those entries are looked at too. (The pack names each entry
+    /// of a table that a program may read any of.)
+    ///
+    /// # Safety
+    /// As [`Self::seen`].
+    unsafe fn depth_read_by(&mut self, n: usize, roots: &Roots, plan: &Plan, fits: impl Fn(&Seen) -> bool) -> Option<Seen> {
+        // SAFETY: the caller's.
+        let there = unsafe { self.read_by(n, roots, plan, &fits) };
+        if there.is_some() || crate::render::card::radeon().is_none() {
+            return there;
+        }
+        // SAFETY: the caller's.
+        plan.slot_entries.iter().find_map(|&place| unsafe { self.seen_read(n, roots, place, &fits) })
     }
 
     /// (All that the passes read and write is their own, or the engine's program was at it just before, in the same list. The mirror's light says so itself.)
@@ -446,7 +523,7 @@ impl Recorder {
     /// # Safety
     /// The dispatch was recorded just now, with [`Recorder::arguments`]; the context's thread.
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
-        const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
+        const GATHERED: [(Part, [u32; 2], u32); 3] = [PLACE, GATHER, (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
         if !wanted.follows(role) || role == Role::Misses && ctx!(self, pipe.values().1, u32) > SEEN_THROUGH {
             return;
@@ -470,7 +547,7 @@ impl Recorder {
                     self.run_passes(list, &image, image.slot, [wanted.neutral, 0.0], size, &[(Part::Neutral, groups, 1)]);
                 }
                 Role::Resolves => {
-                    let Some(depth) = self.read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
+                    let Some(depth) = self.depth_read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
                     let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
@@ -485,13 +562,13 @@ impl Recorder {
                 _ => {
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
-                    let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
-                        None => self.read_by(1, &roots, plan, twice),
+                    let depth = match self.candidate(1, &roots, DEPTH_OF_MISSES, &twice) {
+                        None => self.depth_read_by(1, &roots, plan, twice),
                         there => there,
                     };
                     match depth {
                         Some(depth) => {
-                            let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
+                            let parts = behind_reflections(groups);
                             self.run_passes(list, &image, depth.slot, [wanted.reflections, 0.0], depth.size(), &parts);
                         }
                         None => self.run_passes(list, &image, image.slot, [wanted.reflections, 0.0], size, &[(Part::Bound, groups, 1)]),
@@ -509,7 +586,7 @@ impl Recorder {
             let (param, entry) = written(Role::Measures);
             let Some(i) = roots.table_at(param) else { return };
             let record = self.cell(1, i, entry).record;
-            let Some((address, bytes)) = (record != 0).then(|| self.r.views.bytes_shown(record)).flatten() else {
+            let Some((address, bytes)) = (record != 0).then(|| self.r.views.own_bytes_shown(record)).flatten() else {
                 return self.r.why("light estimate: no bytes where the engine measures light");
             };
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));

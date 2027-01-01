@@ -31,7 +31,7 @@
 //!
 //! - a pass of ours makes the "proxy" the model is shown: the picture as
 //!   8-bit, display-encoded colour at the model's working size ([`scale`]:
-//!   100%, 75%, 50% or 25% of each side). An HDR10 picture is
+//!   25% to 100% of each side). An HDR10 picture is
 //!   brought to linear light relative to the paper white and pressed into
 //!   the proxy's range by one hue-keeping scalar;
 //! - the model is evaluated on the proxy;
@@ -96,7 +96,10 @@ const GIVE_UP_AFTER: u32 = 8;
 // Zero is off, one is waiting for the runtime check. Values above one
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// The scale until another is asked. Above it the picture hardly comes closer to that of the full
+/// size, while the cost goes on growing with the number of pixels.
+const USUAL_SCALE: f32 = 0.7;
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(USUAL_SCALE.to_bits());
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -225,12 +228,45 @@ fn guardrails() -> bool {
     *ON.get_or_init(|| crate::optimization("LARP_NR_GUARDRAILS"))
 }
 
+static FORCE_ASKED: AtomicBool = AtomicBool::new(false);
+
+fn force_env_truthy(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
+}
+
+fn forced_by_environment() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| force_env_truthy(std::env::var("LARP_NR_FORCE").ok().as_deref()))
+}
+
+/// "force on" (`true`), or one of the other choices. Counts from the next frame.
+pub fn ask_force(on: bool) {
+    if FORCE_ASKED.swap(on, Relaxed) != on {
+        if on && matches!(PAUSE.load(Relaxed), MEMORY | DIRECT) {
+            pause(0);
+        }
+        tracing::info!("DLSS neural rendering: force on = {on}");
+    }
+}
+
+pub fn force_asked() -> bool {
+    FORCE_ASKED.load(Relaxed)
+}
+
+/// The choice "force on" or `LARP_NR_FORCE=1`: keep Neural Rendering enabled
+/// through VRAM pressure, over-budget pauses, guardrails, session lockouts,
+/// direct/unlocked-FG pauses, and relapse backoff. Hardware, driver, DLL and
+/// signature/hash safety checks still apply.
+pub(crate) fn forced() -> bool {
+    force_asked() || forced_by_environment()
+}
+
 // The presenter is the first guaranteed runtime-only entry. Keep settings
 // queries, shader preparation and offline probes free of file side effects.
 fn start_session() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        if !guardrails() || RUN.get().is_some() {
+        if !guardrails() || forced() || RUN.get().is_some() {
             return;
         }
         let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) else {
@@ -315,27 +351,18 @@ pub(crate) fn epoch() -> u64 {
     }
 }
 
-/// The model's working scale, each side as a part of the picture's: one
-/// of the scales it is offered ([`SCALES`]), the nearest to what is asked.
+/// The model's working scale, each side as a part of the picture's: the
+/// nearest step of 5% to what is asked, from 25% to 100%.
 pub fn ask_scale(scale: Option<f64>) {
     let bits = scale
         .filter(|v| v.is_finite())
-        .map_or(1.0, |v| nearest_scale(v as f32))
+        .map_or(USUAL_SCALE, |v| nearest_scale(v as f32))
         .to_bits();
     ASKED_SCALE.store(bits, Relaxed);
 }
 
-/// Fractions of each output dimension, largest first to break ties.
-pub const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
-
 fn nearest_scale(v: f32) -> f32 {
-    let mut best = SCALES[0];
-    for s in SCALES {
-        if (s - v).abs() < (best - v).abs() {
-            best = s;
-        }
-    }
-    best
+    (v.clamp(0.25, 1.0) * 20.0).round() / 20.0
 }
 
 pub fn scale() -> f32 {
@@ -382,7 +409,52 @@ fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
     [side(size[0]), side(size[1])]
 }
 
-/// Model defaults shared by creation and evaluation.
+/// What the model is told of its work, each 0 to 1 (`larp_game::settings::NrLevel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Intensity,
+    Structure,
+    Tone,
+    Skin,
+}
+
+/// The levels asked for ([`Level`], floats), at first [`Tuning::DEFAULT`]'s.
+static LEVELS: [AtomicU32; 4] = [
+    AtomicU32::new(Tuning::DEFAULT.intensity.to_bits()),
+    AtomicU32::new(Tuning::DEFAULT.local_structure.to_bits()),
+    AtomicU32::new(Tuning::DEFAULT.local_tone.to_bits()),
+    AtomicU32::new(Tuning::DEFAULT.skin_structure.to_bits()),
+];
+static PRESET: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.preset);
+static STYLE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.style);
+
+/// Which of DLSS 5's neural models (`DLSSNR.Hint.Render.Preset`): 0 to 3. A change recreates the feature.
+pub fn ask_preset(preset: Option<u32>) {
+    let preset = preset.map_or(Tuning::DEFAULT.preset, |v| v.min(3));
+    if PRESET.swap(preset, Relaxed) != preset {
+        let _ = EPOCH.fetch_update(Relaxed, Relaxed, |e| (e > PENDING).then_some(e + 1));
+    }
+}
+
+/// Which look DLSS 5 applies (`DLSSNR.Style`): 0 standard, 1 natural, 2 cinematic, 3.
+pub fn ask_style(style: Option<u32>) {
+    STYLE.store(style.map_or(Tuning::DEFAULT.style, |v| v.min(3)), Relaxed);
+}
+
+/// How the model works from the next frame on, 0 to 1 (skin below 0: as the model likes). Not
+/// chosen: as [`Tuning::DEFAULT`] has it. The rows are Beer 0.15.6's (GPL-3.0-or-later).
+pub fn ask_level(of: Level, value: Option<f64>) {
+    let (least, usual) = match of {
+        Level::Intensity => (0.0, Tuning::DEFAULT.intensity),
+        Level::Structure => (0.0, Tuning::DEFAULT.local_structure),
+        Level::Tone => (0.0, Tuning::DEFAULT.local_tone),
+        Level::Skin => (Tuning::DEFAULT.skin_structure, Tuning::DEFAULT.skin_structure),
+    };
+    let value = value.filter(|v| v.is_finite()).map_or(usual, |v| (v as f32).clamp(least, 1.0));
+    LEVELS[of as usize].store(value.to_bits(), Relaxed);
+}
+
+/// What the model is told, at its creation and at every evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tuning {
     preset: u32,
@@ -404,6 +476,20 @@ impl Tuning {
         skin_structure: -1.0,
         auto_mask: true,
     };
+
+    /// With the levels asked for now.
+    fn asked() -> Tuning {
+        let level = |of: Level| f32::from_bits(LEVELS[of as usize].load(Relaxed));
+        Tuning {
+            preset: PRESET.load(Relaxed),
+            style: STYLE.load(Relaxed),
+            intensity: level(Level::Intensity),
+            local_structure: level(Level::Structure),
+            local_tone: level(Level::Tone),
+            skin_structure: level(Level::Skin),
+            ..Tuning::DEFAULT
+        }
+    }
 
     /// Read by the model when the feature is made, and given again at
     /// every evaluation.
@@ -459,7 +545,11 @@ pub fn status() -> String {
     if applied == 0.0 {
         return "Waiting for depth and motion vectors from DLSS, FSR or XeSS.".into();
     }
-    let mut text = format!("Active at {}.", scale_name(applied));
+    let mut text = format!(
+        "Active at {}{}.",
+        scale_name(applied),
+        if forced() { " (forced)" } else { "" }
+    );
     let requested = scale();
     if requested != applied {
         text.push_str(&format!(" Pending {}.", scale_name(requested)));
@@ -1140,6 +1230,29 @@ static STATE: Mutex<Presenter> = Mutex::new(Presenter {
 });
 
 impl Presenter {
+    /// Whether NR stays paused for memory this frame, or skips the check and
+    /// clears any relapse/strain backoff when `forced` is true.
+    fn should_block_memory(
+        &mut self,
+        forced: bool,
+        guardrails: bool,
+        running: bool,
+        frame: u64,
+        level: u32,
+        memory: Option<crate::cardmem::Figures>,
+        size: [u32; 2],
+        work: [u32; 2],
+    ) -> bool {
+        if forced {
+            self.recovery = None;
+            self.relapses = 0;
+            self.card_strain = Strain::NEW;
+            self.level_strain = Strain::NEW;
+            return false;
+        }
+        guardrails && self.memory_blocked(running, frame, level, memory, size, work)
+    }
+
     /// Whether NR stays paused for memory this frame. `running`: NR's
     /// feature and textures are made (they are kept through a short crossing
     /// of the budget, and a pause resumes only once they are let go).
@@ -1270,7 +1383,7 @@ impl State {
     /// [`make_ahead`] took it away. False if it cannot be, and then neural
     /// rendering is given up.
     fn mark(&mut self, evidence: &runtime::Evidence) -> bool {
-        if self.marked || !guardrails() {
+        if self.marked || !guardrails() || forced() {
             return true;
         }
         let Some(run) = RUN.get() else {
@@ -1621,7 +1734,7 @@ fn room_within(most: Duration, mut fits: impl FnMut() -> bool, dropped: impl Fn(
 /// present lets go.
 /// `LARP_NR_ROOM_FIRST=0` leaves it to the next present.
 pub(crate) fn make_room(scale: f32) {
-    if !NEEDS_CLEANUP.load(Relaxed) || !guardrails() || !crate::optimization("LARP_NR_ROOM_FIRST") {
+    if !NEEDS_CLEANUP.load(Relaxed) || !guardrails() || forced() || !crate::optimization("LARP_NR_ROOM_FIRST") {
         return;
     }
     let Some(made) = held(&STATE).state.as_ref().and_then(|s| s.made_for) else { return };
@@ -1801,7 +1914,10 @@ pub(crate) fn present(
     let mut presenter = held(&STATE);
     let frame = crate::frame::current();
     let running = presenter.state.is_some();
-    if guardrails() && presenter.memory_blocked(
+    let forced_on = forced();
+    if presenter.should_block_memory(
+        forced_on,
+        guardrails(),
         running,
         frame,
         crate::cardmem::pressure_level(),
@@ -1821,7 +1937,7 @@ pub(crate) fn present(
             return None;
         }
     };
-    if evidence.blocked() || (PAUSE.load(Relaxed) == DIRECT && presenter.state.is_some()) {
+    if !forced_on && (evidence.blocked() || (PAUSE.load(Relaxed) == DIRECT && presenter.state.is_some())) {
         pause(DIRECT);
         presenter.stop();
         return None;
@@ -1972,7 +2088,7 @@ fn make(host: &Host, s: &mut State, made: Made, format: DXGI_FORMAT, evidence: &
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::asked();
     if s.made_for != Some(made) {
         // Another picture or working size: the feature and the textures
         // are made again. Asked while the old textures are still resident
@@ -1981,7 +2097,7 @@ fn make(host: &Host, s: &mut State, made: Made, format: DXGI_FORMAT, evidence: &
         let fits = fits_budget(replacing(crate::cardmem::fresh_figures(), resident), size, work);
         s.retire_made();
         s.reap();
-        if !fits {
+        if !fits && !forced() {
             return if guardrails() {
                 pause(MEMORY)
             } else {
@@ -2069,7 +2185,7 @@ fn apply(
     evidence: &runtime::Evidence,
     enhanced: &mut Option<Arc<HostTexture>>,
 ) {
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::asked();
     let finished = s.reap();
     let next = s.sent + 1;
     if !slot_available(next, finished) {
@@ -2272,6 +2388,37 @@ fn frame_region(frame: &Frame, vectors: bool) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_levels_are_the_models_defaults_until_asked() {
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+        for (of, value) in [
+            (Level::Intensity, 0.35),
+            (Level::Structure, 0.0),
+            (Level::Tone, 7.0),
+            (Level::Skin, 0.5),
+        ] {
+            ask_level(of, Some(value));
+        }
+        let want = Tuning { intensity: 0.35, local_structure: 0.0, local_tone: 1.0, skin_structure: 0.5, ..Tuning::DEFAULT };
+        assert_eq!(Tuning::asked(), want);
+        ask_level(Level::Skin, Some(-1.0));
+        assert_eq!(Tuning::asked().skin_structure, -1.0);
+        ask_level(Level::Intensity, Some(f64::NAN));
+        for of in [Level::Structure, Level::Tone, Level::Skin] {
+            ask_level(of, None);
+        }
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+        ask_preset(Some(2));
+        ask_style(Some(1));
+        assert_eq!((Tuning::asked().preset, Tuning::asked().style), (2, 1));
+        ask_preset(Some(9));
+        ask_style(Some(9));
+        assert_eq!((Tuning::asked().preset, Tuning::asked().style), (3, 3));
+        ask_preset(None);
+        ask_style(None);
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+    }
 
     #[test]
     fn direct_route_is_allowed_unless_turned_off() {
@@ -2912,7 +3059,10 @@ mod tests {
     #[test]
     fn quarter_scale_keeps_even_dimensions_and_the_model_minimum() {
         assert_eq!(nearest_scale(0.25), 0.25);
-        assert_eq!(nearest_scale(0.375), 0.5);
+        assert_eq!(nearest_scale(0.6), 0.6);
+        assert_eq!(nearest_scale(0.62), 0.6);
+        assert_eq!([0.0, 0.1, 1.5].map(nearest_scale), [0.25, 0.25, 1.0]);
+        assert_eq!(work_size([3840, 2160], 0.6), [2304, 1296]);
         assert_eq!(work_size([1920, 1080], 0.25), [480, 270]);
         assert_eq!(work_size([1366, 768], 0.25), [342, 192]);
         assert_eq!(work_size([320, 180], 0.25), [80, 64]);
@@ -2998,7 +3148,7 @@ mod tests {
     #[test]
     fn disabled_by_default_and_reset_does_not_request_guides() {
         assert!(!asked());
-        assert_eq!(scale(), 1.0);
+        assert_eq!(scale(), USUAL_SCALE);
         assert_eq!(epoch(), 0);
         ask(Some(true));
         assert!(asked());
@@ -3012,5 +3162,35 @@ mod tests {
         ask(None);
         assert!(!asked());
         assert_eq!(epoch(), 0);
+    }
+
+    #[test]
+    fn force_on_skips_memory_backoff_and_clears_pauses() {
+        assert!(!force_env_truthy(None));
+        assert!(["", "0", "off", "false", "no", "auto"].into_iter().all(|v| !force_env_truthy(Some(v))));
+        assert!(["1", " ON ", "true", "Yes"].into_iter().all(|v| force_env_truthy(Some(v))));
+        assert!(!forced_by_environment(), "test expects LARP_NR_FORCE unset");
+
+        let size = [2560, 1440];
+        let budget = 12 << 30;
+        let over = figures(budget, budget + SEVERE_OVER + 1);
+        let mut p = presenter();
+        assert!(p.should_block_memory(false, true, true, 0, 4, over, size, size));
+        assert!(p.recovery.is_some());
+        assert!(!p.should_block_memory(true, true, true, 1, 4, over, size, size));
+        assert!(p.recovery.is_none());
+        assert_eq!(p.relapses, 0);
+        assert_eq!((p.card_strain.frames, p.level_strain.frames), (0, 0));
+
+        pause(MEMORY);
+        ask_force(true);
+        assert!(forced() && force_asked());
+        assert_eq!(PAUSE.load(Relaxed), 0);
+        pause(DIRECT);
+        ask_force(false);
+        assert!(!forced());
+        ask_force(true);
+        assert_eq!(PAUSE.load(Relaxed), 0);
+        ask_force(false);
     }
 }

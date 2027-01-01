@@ -66,7 +66,7 @@ fn tell(why: &str) {
     // SAFETY: plain calls, with texts that have an end.
     unsafe {
         if GetStdHandle(STD_ERROR_HANDLE).is_null() {
-            let (text, name) = (wide(&format!("The game cannot start: {why}.")), wide("Grand Theft Auto VI"));
+            let (text, name) = (wide(&format!("The game cannot start: {why}.")), wide("Tequila"));
             MessageBoxW(std::ptr::null_mut(), text.as_ptr(), name.as_ptr(), MB_OK | MB_ICONERROR);
         }
     }
@@ -219,8 +219,11 @@ fn set_up() -> Result<Option<usize>, String> {
     tracing::info!("the PC: {}", panels::pc());
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
+    // (Mods may leave no long stretch of low addresses free.)
+    render::space::reserve_low_addresses_early();
     // (Others' changes go into the program as it is, before ours.)
-    mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    let (vicehook_clients, bbc_clients) = mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    mods::truekeys::begin(&at.game, own.info.size_of_image);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));
@@ -229,13 +232,15 @@ fn set_up() -> Result<Option<usize>, String> {
     if let Some(which) = card_options(&at).adapter {
         render::choose_card(Some(which));
     }
-    rows::begins(base, image.info().size_of_image as usize);
+    rows::begins(base, image.info().size_of_image as usize, &at.data.join("menu_style.ini"));
     larp_core::i18n::initialize(None);
+    tequila_overlay::overlay::set_translator(larp_core::i18n::lookup);
     panels::load(at.data.join("settings.ini"));
     trainer::rows::load(&at.data.join("settings.ini"));
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
+    engine::fast_startup::before_device(&is, base, image.info());
     let host = tequila_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
     // Only the recording setup touches the title image here. All later hooks must see the moved arrays.
     let began = Instant::now();
@@ -270,27 +275,74 @@ fn set_up() -> Result<Option<usize>, String> {
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;
+        // VISE initializes its bridge in parallel with device setup.
+        // Classic clients register before profile resolution and game entry.
+        vicehook_clients.finish();
         render::install(base, &places)?;
         panels::install();
         advice::begins();
         achievements::install(base, &game.storage);
-        achievements::pause::install(base, image.info().size_of_image as usize);
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
-        system::install(title::BUILD, base, game)?;
+        let watch_storage = mods::title_watch::active() || mods::generic_data_rpf_watch();
+        // (Before the engine opens its files.)
+        mods::overlays::start(&at.game);
+        system::install(title::BUILD, base, game, bbc_clients.active() || watch_storage)?;
+        mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();
         scripthook::install(title::BUILD, base);
+        engine::fast_startup::install(&is, base, image.info())?;
         trainer::install(base);
         impulse::install();
+        // Classic weather clients must have had a chance to register first.
+        engine::install_weather(base)?;
+        tracing::info!("the engine: every change is in place");
         engine::finish(base, image.info());
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)
     system::census::install(&programs)?;
+    // Native owns the title image from process start. Notify compatible mods
+    // on this thread after binding imports, before handing control to the title.
+    // SAFETY: the verified image and its TLS are live, and title code has not run.
+    unsafe { bbc_clients.start(base, larp_loader::title_tls_index(), &at.program) };
+    let watched = mods::title_watch::active();
+    let watch_storage = watched || mods::generic_data_rpf_watch();
+    if watch_storage {
+        // SAFETY: as below. A one-shot texture provider finishes before the watcher can wrap the factory.
+        unsafe { system::storage::prepare() };
+    }
+    // SAFETY: the import table is now final and all clients are still mapped.
+    unsafe { system::storage::connect() };
+    if watch_storage {
+        // SAFETY: a title watcher wraps the factory only once the title runs (or early from a proxy worker).
+        unsafe { system::storage::watch() };
+    }
+    // The title imports are complete now, including Native sound and video.
+    mods::late_plugins::start(&image);
+    // Load NativeQuit after every plugin so exit_game sees it only when active.
+    // SAFETY: the title image is mapped and nothing of it has run yet.
+    unsafe { engine::install_exit_game(base) };
+    // (After every mod that starts before the game: ours go in front of theirs, and the last row is then ours.)
+    if achievements::pause::asked() || achievements::pause::exit_wanted() {
+        let size = image.info().size_of_image as usize;
+        if watched {
+            // SAFETY: nothing of the title runs yet; the image stays mapped.
+            unsafe { achievements::pause::install_later(base, size) };
+        } else {
+            // SAFETY: nothing of the title runs yet.
+            unsafe { achievements::pause::install(base, size) };
+        }
+    }
     system::ends_with_its_start();
+    if watched {
+        // (After every mod that starts before the title, so that the watcher finds the title's own text lookup.)
+        // SAFETY: the program of this build; nothing of it has run.
+        unsafe { mods::title_watch::lookup::stand_aside(base) };
+    }
     // (`tequila.exe` waits for this line: apps/larp/src/native.rs.)
     tracing::info!("everything is in place; the game begins");
     larp_core::logging::write_behind();
@@ -329,6 +381,13 @@ fn crashes(at: &Folders, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_addresses_are_taken_before_mods_load() {
+        let source = include_str!("start.rs");
+        let at = |call: &str| source.find(call).unwrap();
+        assert!(at("render::space::reserve_low_addresses_early();") < at("mods::load_mods("));
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {

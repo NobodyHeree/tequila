@@ -943,17 +943,14 @@ const fn performance_mode(quality: i32) -> bool {
     matches!(quality, 0 | 3)
 }
 
-/// RR's preset for a mode: the one asked, else (0, the default) E from Balanced
-/// up and F for Performance and Ultra Performance. F keeps hair, skin and signs
-/// sharper while the camera turns, but trembles more where it is dark: by 15 %
-/// under a turning camera, by a sixth to three quarters under a still one (RTX
-/// 4080 SUPER, 3440x1440 Quality, a yard in the afternoon). E stands in for F
-/// where the driver lacks it (`f_missing`, [`rr_f_missing`]).
-const fn rr_render_preset(preset: u32, performance_mode: bool, f_missing: bool) -> u32 {
-    match (preset, performance_mode) {
-        (0, true) | (RR_PRESET_F, _) => if f_missing { RR_PRESET_E } else { RR_PRESET_F },
-        (0, false) => RR_PRESET_E,
-        (preset, _) => preset,
+/// RR's preset for a mode: the one asked, else (0, the default) D, avoiding the road and tail-light ghosting reported with E and F.
+/// E and F remain selectable explicitly; E stands in for F where the driver lacks it (`f_missing`, [`rr_f_missing`]).
+const fn rr_render_preset(preset: u32, _performance_mode: bool, f_missing: bool) -> u32 {
+    const RR_PRESET_D: u32 = 4;
+    match preset {
+        0 => RR_PRESET_D,
+        RR_PRESET_F if f_missing => RR_PRESET_E,
+        preset => preset,
     }
 }
 
@@ -982,14 +979,48 @@ fn preset_name(preset: u32) -> String {
 
 /// The preset of the Super Resolution feature made last (0: none yet).
 static SR_PRESET: AtomicU32 = AtomicU32::new(0);
+/// Publish the kind and accepted preset together. SR preset 0 is a valid
+/// request, distinct from no evaluation and from a standby SR creation.
+static ACTIVE_PRESET: AtomicU64 = AtomicU64::new(0);
+const ACTIVE_SR: u64 = 1 << 32;
+const ACTIVE_RR: u64 = 2 << 32;
+
+fn resolve_active_preset(active: u64, sr: u32, configured: u32) -> u32 {
+    if active != 0 {
+        active as u32
+    } else if sr != 0 {
+        sr
+    } else {
+        configured
+    }
+}
 
 pub(crate) fn active_preset() -> Option<String> {
     NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| {
-        preset_name(match SR_PRESET.load(Relaxed) {
-            0 => ngx.preset,
-            made => made,
-        })
+        preset_name(resolve_active_preset(ACTIVE_PRESET.load(Relaxed), SR_PRESET.load(Relaxed), ngx.preset))
     })
+}
+
+pub(crate) fn log_state(reason: &str) {
+    // A settings change may precede device selection. Don't probe or cache
+    // the adapter just to report an as-yet undecided SR default.
+    let sr = NGX.get().map(|ngx| ngx.preset).or_else(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()));
+    let active = ACTIVE_PRESET.load(Relaxed);
+    tracing::info!(
+        target: "dlss_state",
+        reason,
+        rt_mode = %std::env::var("LARP_RT").unwrap_or_else(|_| "unset".to_owned()),
+        rr_asked = crate::rr::asked(),
+        rr_available = rr_available(),
+        rr_vram_deferred = crate::rr::is_vram_deferred(),
+        rr_forced = crate::rr::forced(),
+        firefly_bias_fix = bias_mask::firefly_fix(),
+        sr_preset = %sr.map_or_else(|| "auto".to_owned(), preset_name),
+        rr_preset = %preset_name(crate::rr::preset()),
+        active_preset = %preset_name(resolve_active_preset(active, SR_PRESET.load(Relaxed), sr.unwrap_or_default())),
+        active_rr = active & ACTIVE_RR != 0,
+        "dlss/rr state"
+    );
 }
 
 /// NGX searches the executable and the optional model directory. An
@@ -1140,6 +1171,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
         rr_available,
     });
+    log_state("init");
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
@@ -1175,8 +1207,19 @@ struct Feature {
     auto_exposure: bool,
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
+    /// Preset accepted when this feature was created (SR or RR).
+    preset: u32,
     last_evaluated: AtomicU64,
     idle_release: AtomicBool,
+}
+
+impl Feature {
+    fn evaluated(&self) {
+        let active = u64::from(self.preset) | if self.packed.is_some() { ACTIVE_RR } else { ACTIVE_SR };
+        if ACTIVE_PRESET.swap(active, Relaxed) != active {
+            log_state("eval_switch");
+        }
+    }
 }
 
 impl Drop for Feature {
@@ -1812,8 +1855,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // (A DLSS context's: FSR's answered above, XeSS has no Ray
+            // Reconstruction.)
+            // SAFETY: made by `create_context`, alive until the title
+            // destroys it.
+            let other = !ctx.is_null() && unsafe { (*ctx.cast::<Context>()).xess.is_some() };
+            let rr = !other && upscaler() == DLSS && crate::rr::ready();
+            let count = jitter_phases(render, display, rr);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1874,6 +1922,39 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// Ray Reconstruction gathers its picture over at least so many jitter
+/// positions, also where few pixels or none are left out (Darner #1229).
+const RR_PHASES: i32 = 32;
+
+/// The jitter positions for a render width and a display width. As FSR: 8
+/// times the ratio of pixel areas.
+fn jitter_phases(render: u32, display: u32, rr: bool) -> i32 {
+    let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+    if rr { count.max(RR_PHASES) } else { count }
+}
+
+/// What a feature is made with, of the context's flags. Ray Reconstruction
+/// never has auto exposure (Darner #1229).
+fn creation_flags(ctx_flags: u32, auto_exposure: bool, rr: bool) -> i32 {
+    let mut flags = 0;
+    if ctx_flags & FFX_HDR != 0 {
+        flags |= DLSS_IS_HDR;
+    }
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+        flags |= DLSS_MV_LOW_RES;
+    }
+    if ctx_flags & FFX_MV_JITTERED != 0 {
+        flags |= DLSS_MV_JITTERED;
+    }
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
+        flags |= DLSS_DEPTH_INVERTED;
+    }
+    if auto_exposure && !rr {
+        flags |= DLSS_AUTO_EXPOSURE;
+    }
+    flags
+}
+
 /// The perf-quality value for a render-to-output ratio. Ultra Quality (0.77) is told as MaxQuality: NGX has a value for
 /// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
 /// for DLSS and Ray Reconstruction alike), and takes any render size up to
@@ -1897,6 +1978,7 @@ fn make_feature(
     request: FeatureRequest,
 ) -> Option<Feature> {
     let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
+    let auto_exposure = auto_exposure && packed.is_none();
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1906,22 +1988,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
-        flags |= DLSS_IS_HDR;
-    }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
-        flags |= DLSS_MV_LOW_RES;
-    }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
-        flags |= DLSS_MV_JITTERED;
-    }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
-        flags |= DLSS_DEPTH_INVERTED;
-    }
-    if auto_exposure {
-        flags |= DLSS_AUTO_EXPOSURE;
-    }
+    let flags = creation_flags(ctx.flags, auto_exposure, packed.is_some());
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -2028,6 +2095,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        preset: preset_val,
         last_evaluated: AtomicU64::new(0),
         idle_release: AtomicBool::new(false),
     })
@@ -2457,7 +2525,8 @@ fn feature_matches(f: &Feature, render: [u32; 2], request: FeatureRequest) -> bo
         && f.quality == request.quality
         && render[0] <= f.render[0]
         && render[1] <= f.render[1]
-        && (f.auto_exposure || !request.auto_exposure)
+        // (RR is made without it whatever is asked.)
+        && (f.auto_exposure || !request.auto_exposure || request.packed.is_some())
         && f.packed == request.packed
 }
 
@@ -3259,8 +3328,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             let (gathered, left) = with_rr_clean(to_fold.take(), || {
                 crate::rr::gbuffer::gather_with_gap(|| {
-                    with_rr_masks(masks.unwrap_or_default(), || {
-                        crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth)
+                    let (masks, bias_color) = bias_mask::rr_inputs(masks.unwrap_or_default(), color_res.as_ref());
+                    with_rr_masks(masks, || {
+                        crate::rr::gather(list, render, ctx.flags, bias_color, rr_depth)
                     })
                 })
             });
@@ -3340,7 +3410,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                             // SAFETY: open host list, live RR feature, guide textures and parameter map.
                             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-                        })
+                        }).inspect(|_| feature.evaluated())
                     };
                     state.after_foreign(list);
                     hold_feature_on_list(list, feature);
@@ -3439,8 +3509,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     return;
                 }
                 let brief = last.missed_briefly(rr_brief_miss(), dispatch);
-                if (brief || !reset && menu::enabled(stale_gap)) && let Some(color) = color_res.as_ref() {
-                    // SAFETY: the list holds the color input throughout dispatch.
+                if (brief || !reset && menu::enabled(stale_gap)) && let Some(title) = color_res.as_ref() {
+                    // The clean copy, as DLSS reads it: this pass keeps no history, but the title's
+                    // bloom takes what an endless texel becomes here for light.
+                    let clean = (color != title_inputs.0).then_some(color);
+                    // SAFETY: a pooled copy, alive: the list holds it until it has run.
+                    let clean = clean.and_then(|raw| unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned());
+                    let color = clean.as_ref().unwrap_or(title);
+                    // SAFETY: the list holds either texture throughout dispatch.
                     let own = unsafe { color.GetDesc() }.Format;
                     let format = if crate::rr::typeless(own.0 as u32) {
                         crate::resource::view_format(title_color).map_or(own, |f| DXGI_FORMAT(f as i32))
@@ -3494,7 +3570,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
                     // SAFETY: an open host list, a live feature and its map.
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-                })
+                }).inspect(|_| feature.evaluated())
             };
             state.after_foreign(list);
             hold_feature_on_list(list, feature);
@@ -4093,6 +4169,41 @@ mod tests {
     }
 
     #[test]
+    fn ray_reconstruction_has_at_least_32_jitter_positions() {
+        use super::jitter_phases;
+        // Quality, Ultra Quality, Native (DLAA).
+        for render in [1707, 1971, 2560] {
+            assert_eq!(jitter_phases(render, 2560, true), 32, "{render}");
+            assert!(jitter_phases(render, 2560, false) < 32, "{render}");
+        }
+        assert_eq!(jitter_phases(2560, 2560, false), 8);
+        // Ultra Performance has more already.
+        assert_eq!(jitter_phases(853, 2560, true), jitter_phases(853, 2560, false));
+        assert!(jitter_phases(853, 2560, true) > 32);
+    }
+
+    #[test]
+    fn ray_reconstruction_never_has_auto_exposure_and_sr_is_as_before() {
+        use super::{
+            DLSS_AUTO_EXPOSURE, FFX_DEPTH_INVERTED, FFX_HDR, FeatureRequest, creation_flags, feature_matches,
+        };
+        let flags = FFX_HDR | FFX_DEPTH_INVERTED;
+        let without = creation_flags(flags, false, false);
+        assert_eq!(without & DLSS_AUTO_EXPOSURE, 0);
+        assert_eq!(creation_flags(flags, true, false), without | DLSS_AUTO_EXPOSURE);
+        assert_eq!([creation_flags(flags, true, true), creation_flags(flags, false, true)], [without; 2]);
+        // An SR feature without it is made again for a frame that needs it; an
+        // RR feature is not, or it would be at every frame.
+        let feature = dummy_feature(TEST_ASKED.render, TEST_ASKED.output);
+        let wanted = FeatureRequest { auto_exposure: true, ..TEST_ASKED };
+        assert!(!feature_matches(&feature, TEST_ASKED.render, wanted));
+        let mut rr = dummy_feature(TEST_ASKED.render, TEST_ASKED.output);
+        rr.packed = Some(true);
+        assert!(feature_matches(&rr, TEST_ASKED.render, FeatureRequest { packed: Some(true), ..wanted }));
+        assert!(!feature_matches(&rr, TEST_ASKED.render, wanted), "not for SR");
+    }
+
+    #[test]
     fn a_feature_made_ahead_is_the_one_the_dispatch_asks_for() {
         use super::{FFX_AUTO_EXPOSURE, FeatureRequest, feature_matches, request_ahead};
         let made = |r: FeatureRequest| {
@@ -4157,6 +4268,7 @@ mod tests {
             quality: 2,
             auto_exposure: false,
             packed: None,
+            preset: 0,
             last_evaluated: super::AtomicU64::new(0),
             idle_release: super::AtomicBool::new(false),
         }
@@ -4562,6 +4674,18 @@ mod tests {
     }
 
     #[test]
+    fn active_preset_prefers_last_evaluated_over_sr_preset() {
+        use super::{ACTIVE_RR, ACTIVE_SR, PRESET_K, PRESET_M, RR_PRESET_E, RR_PRESET_F, preset_name, resolve_active_preset};
+        let last = |kind, preset| preset_name(resolve_active_preset(kind | u64::from(preset), PRESET_M, PRESET_K));
+        assert_eq!(last(ACTIVE_RR, RR_PRESET_E), "E");
+        assert_eq!(last(ACTIVE_RR, RR_PRESET_F), "F");
+        assert_eq!(last(ACTIVE_SR, PRESET_K), "K");
+        assert_eq!(last(ACTIVE_SR, 0), "default");
+        assert_eq!(preset_name(resolve_active_preset(0, PRESET_M, PRESET_K)), "M");
+        assert_eq!(preset_name(resolve_active_preset(0, 0, PRESET_K)), "K");
+    }
+
+    #[test]
     fn an_rtx_20_or_30_gets_k_unless_the_int8_kernels_are_there() {
         use super::{PRESET_K, PRESET_M, preset_by_card};
         assert_eq!(preset_by_card(false, false), PRESET_M);
@@ -4571,11 +4695,12 @@ mod tests {
     }
 
     #[test]
-    fn ray_reconstruction_runs_e_from_balanced_up_and_f_below_unless_asked_otherwise() {
+    fn ray_reconstruction_runs_d_unless_asked_otherwise() {
         use super::{RR_PRESET_E, RR_PRESET_F, performance_mode, perf_quality, rr_preset_hints, rr_render_preset};
-        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
-            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), false), expected, "{ratio}");
-            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), true), RR_PRESET_E, "{ratio}");
+        const RR_PRESET_D: u32 = 4;
+        for ratio in [1.0, 0.667, 0.58, 0.5, 0.333] {
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), false), RR_PRESET_D, "{ratio}");
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), true), RR_PRESET_D, "{ratio}");
         }
         for asked in [4u32, 5, 6] {
             for performance in [false, true] {
@@ -4584,8 +4709,7 @@ mod tests {
             }
         }
         let hints = rr_preset_hints(0, false);
-        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_E).count(), 4);
-        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_F).count(), 2);
+        assert!(hints.iter().all(|&(_, v)| v == RR_PRESET_D));
         assert!(rr_preset_hints(RR_PRESET_F, false).iter().all(|&(_, v)| v == RR_PRESET_F));
         assert_eq!(hints.iter().map(|&(mode, _)| mode).collect::<std::collections::HashSet<_>>().len(), 6);
     }

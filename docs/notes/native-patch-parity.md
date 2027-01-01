@@ -71,6 +71,7 @@ The thirty that stood here are closed. What is left, and every switch and settin
 | `weather.rs` | the weather goes on: seasons, scripts' locks, missions, a hold that nobody lets go | yes | `engine/weather.rs`, on unless `0` | - |
 | `rain.rs` | rain in free roam, and the sky and wetness that go with it | yes | `engine/rain.rs`, on unless `0`; `rain_fix` in the menu | - |
 | `gi_ultra.rs` | Ultra reflections get finite ranges | yes | `engine/small.rs` | - |
+| `gi_ultra::full_reflections` | reflections on the whole grid at every quality, on request | yes | `engine/ultra.rs` | `LARP_FULL_REFLECTIONS` |
 | `hair.rs` | hair keeps its shadow in the sun with local ray-traced shadows at Low | yes | `engine/hair.rs` | - |
 | `tree_quality.rs`, `tree_keys.rs` | quality above the engine's own without vanishing trees | yes | `engine/tree_quality.rs`, `tree_keys.rs` | - |
 | `title_opt.rs` | faster spots in the engine, four of them on: a cache in front of the pipelines' table (`+0xB5A5D0`), 44 counters without a loop, a scan with AVX2 (`+0x4DA9EC0`), a division (`+0x4D9F2F8`) | yes | `engine/hotspots.rs`; the pipelines' table is replaced whole (`render/engine.rs`) | - |
@@ -114,10 +115,9 @@ holds them by the same rules (`settings/held.rs`, `RULES`), with the same switch
 
 | Setting | Held | Why | Released by |
 | --- | --- | --- | --- |
-| `rt_directional_shadows` | at Low | hair glows in the sun above it | `LARP_RT_SUN_ABOVE_LOW=1` |
-| `rt_local_shadows` | not above the engine's own | lamps cast blocks | `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` |
 | `alpha_transmission` | not above the engine's own | coloured noise on faces | `LARP_THIN_LIGHT_ABOVE_RETAIL=1` |
 | `tree_quality`, `imposter_quality` | not above the engine's own, unless `tree_quality.rs` is in | trees vanish | `LARP_TREES_ABOVE_RETAIL=1` |
+| `rt_local_shadows` | not above the engine's own on a Radeon, Native only (`held::LAMPS_ON_RADEON`) | the card stops answering | `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` |
 | `global_illumination_quality` | Ultra by the rule in `clamp_gi_ultra` | white fog, mirrors blown out | `LARP_RT_GI_ULTRA` |
 | `directional_screen_space_shadow_quality` | off | shadows cut off on cars, people and edges | `LARP_SSS_ABOVE_OFF=1` |
 | `vrs_enabled` | off | 2x2 blocks at shadow edges and in reflections | `LARP_VRS_ALLOW=1` |
@@ -246,7 +246,7 @@ one made before.
 | --- | --- | --- |
 | Local shadow denoisers averaged (0.5.2) | `shaders/replace` | yes |
 | Sun shadow's edge over four angles (`1679e23b`) | `191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127` | yes |
-| Dark blocks in lamp shadows | `shaders/replace` | yes |
+| Dark blocks in lamp shadows | `shaders/replace`, `shadow_atlas.hlsli` | yes, with a history of its own: `shaders/native-replace/lamp_history.hlsli`, `render/lamp_history.rs` |
 | Stripes in the ray tables at native 4K (`732ce362`) | translator and 0873f80d... among the programs | yes; `0873f80dd84a3c5c` is translated on NVIDIA, and the translator has the fix too |
 | A light probe's ray goes through its own lamps (`f153c485`) | translator | yes |
 | Finite lighting on a mirror (`7211fc13`) | translator | yes |

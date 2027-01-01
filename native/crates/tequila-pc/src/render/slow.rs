@@ -51,7 +51,7 @@ pub(crate) enum On {
 /// How many kinds there are.
 pub(crate) const KINDS: usize = 17;
 
-const NAMES: [&str; KINDS] = [
+pub(super) const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -100,6 +100,19 @@ pub(crate) fn spent(on: On, time: Duration) {
         if let Some(began) = now.checked_sub(time).filter(|_| when.len() < REMEMBERED) {
             when.push((began, now));
         }
+    }
+    // (Whether a frame waited for it: [`super::hitch_chain`], if somebody asked. The many short ones do not even look.)
+    if time >= HELD || matches!(on, On::Card | On::Lists) {
+        super::hitch_chain::did(on, time);
+    }
+}
+
+/// `frames::shown` samples the sums and clears the maxima. Include this handoff in that sample, even for a generated frame.
+/// A failed attempt still took time, but does not end the interval between successful presents.
+pub(super) fn screen(time: Duration, shown: bool, finish: impl FnOnce()) {
+    spent(On::Screen, time);
+    if shown {
+        finish();
     }
 }
 
@@ -278,7 +291,9 @@ impl Slow {
             *new -= old;
         }
         self.before = now;
-        if !is_long(took, usual) {
+        let long = is_long(took, usual);
+        super::hitch_chain::shown(number, usual, long);
+        if !long {
             return None;
         }
         let at = self.longest.partition_point(|l| l.took >= took);
@@ -484,6 +499,7 @@ mod tests {
         let ms = Duration::from_millis;
         // (The sums are everybody's: other tests may add to them, so only what is told of the kinds used here is looked at.)
         let mut slow = Slow::default();
+        screen(ms(1), false, || panic!("no frame was handed over"));
         slow.frame(1, ms(500), Duration::ZERO);
         assert!(slow.told().is_empty(), "nobody knows yet what is usual");
         spent(On::Programs, ms(7));
@@ -493,8 +509,12 @@ mod tests {
         spent(On::Programs, ms(20));
         spent(On::Programs, ms(5));
         spent(On::Pages, Duration::from_micros(40));
-        slow.frame(3, ms(48), ms(16));
-        slow.frame(4, ms(70), ms(16));
+        screen(ms(13), true, || {
+            slow.frame(3, ms(48), ms(16));
+        });
+        screen(ms(2), true, || {
+            slow.frame(4, ms(70), ms(16));
+        });
         // One that is felt has a line at once, with the longest of each kind and not the sum. (Others' tests may add to what is unexplained here.)
         spent(On::Compiled, ms(300));
         spent(On::Compiled, ms(290));
@@ -506,6 +526,8 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), 2);
         assert!(told[0].starts_with("frame 4 took 70.0 ms and was over at "), "the longest comes first: {}", told[0]);
+        assert!(told[0].contains("handing the picture over 2.0 ms (1)"), "{}", told[0]);
+        assert!(told[1].contains("handing the picture over 13.0 ms (1)"), "{}", told[1]);
         assert!(!told[0].contains("graphics programs"), "{}", told[0]);
         assert!(told[1].contains("frame 3 took 48.0 ms") && told[1].contains("waiting for graphics programs 25.0 ms (2)"), "{}", told[1]);
         assert!(!told[1].contains("pages"), "too little for a word: {}", told[1]);

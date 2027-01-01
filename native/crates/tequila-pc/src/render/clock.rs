@@ -7,7 +7,7 @@
 //!
 //! With work on more than one queue the report also says how long each of them worked and how long two did at once ([`beside`]), and with
 //! `LARP_PC_RENDER_TIMELINE=<folder>` the last lists before each report are written there, one a line: the queue, when it began and ended, and what
-//! was in it. (All queues of a card have one clock.)
+//! was in it. (The timings across queues assume their timestamps can be compared directly; the clock does not calibrate individual queues.)
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -41,6 +41,37 @@ pub(crate) const TOPS: u64 = 8;
 /// What keeps the card awake ([`super::cardawake`]).
 const AWAKE: u64 = 9;
 
+/// The kind of the work of ours recorded from `at` ([`super::recorder`]'s lists of our own), so that the report says where each comes from
+/// instead of one line for all of them. Above every kind of [`super::recorder`]'s own numbers, as programs are.
+pub(crate) fn ours_kind(at: &std::panic::Location<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (at.file(), at.line()).hash(&mut hasher);
+    hasher.finish() | 1 << 63
+}
+
+/// What the work of ours recorded from `at` is called: `of our own: render/pt/gpu.rs:812`.
+pub(crate) fn ours_name(at: &std::panic::Location<'_>) -> String {
+    let file = at.file().replace('\\', "/");
+    let short = file.rsplit_once("/src/").map_or(file.as_str(), |(_, rest)| rest);
+    format!("of our own: {short}:{}", at.line())
+}
+
+/// What those are called ([`super::trail`]).
+pub(super) fn called(kind: u64) -> &'static str {
+    match kind {
+        HOME => "back to the layouts between lists",
+        COPIES => "copies",
+        CLEARS => "clears",
+        ASIDE => "of our own",
+        STRUCTURES => "structures for rays",
+        ROWS => "rows for the title's processor",
+        UNPACKING => "structures for rays: unpacking",
+        TOPS => "structures for rays: of instances",
+        _ => "?",
+    }
+}
+
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
     answers: ID3D12Resource,
@@ -60,7 +91,6 @@ pub(crate) struct Clock {
 #[derive(Default)]
 struct Sums {
     frames: u64,
-    queues: [Queue; 2],
     /// Ticks and stretches of a kind, by queue.
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// Lists beyond [`LISTS`].
@@ -162,6 +192,29 @@ struct Queue {
     lists: u64,
 }
 
+/// The work of the two groups of queues, and the gaps in their work. This assumes comparable timestamps, as does `beside`.
+fn queue_times(spans: &mut [Span], least: u64) -> ([Queue; 2], (u64, u64)) {
+    // (Lists land in queue order, not necessarily in time order. Counting the gaps already sorts them by time.)
+    let gaps = idle(spans, least);
+    let mut queues = [Queue::default(); 2];
+    let mut seen = [false; 2];
+    for &Span { from, to, queue } in spans.iter() {
+        let group = usize::from(queue != 0);
+        let q = &mut queues[group];
+        q.lists += 1;
+        if to < from {
+            continue;
+        }
+        if !seen[group] {
+            (q.first, q.last) = (from, from);
+            seen[group] = true;
+        }
+        q.busy += to.saturating_sub(from.max(q.last));
+        q.last = q.last.max(to);
+    }
+    (queues, gaps)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -242,13 +295,6 @@ impl Clock {
             let name = lock(&self.called).remove(&number).unwrap_or(0);
             lists.push_back(Lined { queue: which, name, kinds: marks.to_vec(), at: at.to_vec() });
         }
-        let q = &mut s.queues[queue];
-        if q.lists == 0 {
-            (q.first, q.last) = (from, from);
-        }
-        q.lists += 1;
-        q.busy += to.saturating_sub(from.max(q.last));
-        q.last = q.last.max(to);
     }
 
     /// What keeps the card awake ran from then until then.
@@ -305,7 +351,8 @@ impl Clock {
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
         let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
-        for (n, q) in s.queues.iter().enumerate() {
+        let (queues, (times, ticks)) = queue_times(&mut s.spans, self.rate as u64);
+        for (n, q) in queues.iter().enumerate() {
             let mut kinds: Vec<(u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, c))| (*t, *c, *k)).collect();
             kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
             let shown = kinds.len().min(named(n));
@@ -325,7 +372,6 @@ impl Clock {
             text.push(';');
         }
         // (What puts the picture on the screen has no clock: 0.35 to 0.55 ms at a frame's end look like a gap.)
-        let (times, ticks) = idle(&mut s.spans, self.rate as u64);
         text.push_str(&format!(" no queue had work {times} times for 1 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
         if !s.counts.is_empty() {
             let all = |t: u64| t as f64 / self.rate;
@@ -412,6 +458,89 @@ mod tests {
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
     }
 
+    /// Each place that records work of ours gets a kind of its own, named by its file under `src` and its line, and above every number the recorder
+    /// gives its own kinds (draws and dispatches of the title stay below `1 << 20`, the named kinds are 1 to 9).
+    #[test]
+    fn work_of_ours_is_named_by_where_it_is_recorded() {
+        let here = std::panic::Location::caller();
+        let there = std::panic::Location::caller();
+        assert_ne!(ours_kind(here), ours_kind(there), "two lines, two kinds");
+        assert_eq!(ours_kind(here), ours_kind(here));
+        assert!(ours_kind(here) >= 1 << 63 && ours_kind(there) >= 1 << 63);
+        let name = ours_name(here);
+        assert!(name.starts_with("of our own: render/clock.rs:"), "{name}");
+        assert_eq!(name, format!("of our own: render/clock.rs:{}", here.line()));
+    }
+
+    fn queue_totals(spans: &mut [Span]) -> [(u64, u64, u64); 2] {
+        queue_times(spans, 1)
+            .0
+            .map(|q| (q.busy, q.last - q.first, q.lists))
+    }
+
+    #[test]
+    fn queue_times_do_not_depend_on_when_the_lists_landed() {
+        let span = |queue, from, to| Span { from, to, queue };
+        for (mut spans, expected) in [
+            ([span(1, 40, 50), span(2, 10, 20)], (20, 40, 2)),
+            ([span(1, 20, 40), span(2, 10, 30)], (30, 30, 2)),
+        ] {
+            assert_eq!(queue_totals(&mut spans), [(0, 0, 0), expected]);
+            spans.reverse();
+            assert_eq!(queue_totals(&mut spans), [(0, 0, 0), expected]);
+        }
+        let spans = [span(1, 10, 20), span(2, 40, 50), span(7, 15, 30)];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            assert_eq!(
+                queue_totals(&mut order.map(|i| spans[i])),
+                [(0, 0, 0), (30, 40, 3)]
+            );
+        }
+    }
+
+    #[test]
+    fn queue_times_count_overlaps_once_and_keep_all_the_lists() {
+        let span = |queue, from, to| Span { from, to, queue };
+        let mut spans = [
+            span(7, 20, 30),
+            span(0, 100, 110),
+            span(1, 10, 20),
+            span(2, 12, 15),
+            span(1, 10, 20),
+            span(0, 90, 100),
+            span(3, 25, 35),
+        ];
+        let expected = [(20, 20, 2), (25, 25, 5)];
+        assert_eq!(queue_totals(&mut spans), expected);
+        spans.reverse();
+        assert_eq!(queue_totals(&mut spans), expected);
+    }
+
+    #[test]
+    fn empty_and_inverted_spans_do_not_add_work_to_the_queue() {
+        let span = |queue, from, to| Span { from, to, queue };
+        assert_eq!(queue_totals(&mut []), [(0, 0, 0); 2]);
+        assert_eq!(
+            queue_totals(&mut [span(2, 30, 20), span(1, 10, 5)]),
+            [(0, 0, 0), (0, 0, 2)]
+        );
+        assert_eq!(
+            queue_totals(&mut [span(2, 60, 50), span(2, 10, 10), span(7, 20, 30)]),
+            [(0, 0, 0), (10, 20, 3)]
+        );
+        assert_eq!(
+            queue_totals(&mut [span(0, u64::MAX - 2, u64::MAX), span(0, 0, 1)]),
+            [(3, u64::MAX, 2), (0, 0, 0)]
+        );
+    }
+
     #[test]
     fn a_list_that_begins_while_the_card_is_kept_awake_is_seen() {
         let span = |queue, from, to| Span { from, to, queue };
@@ -461,7 +590,8 @@ mod tests {
         (0..2).for_each(|_| clock.frame());
         {
             let s = lock(&clock.sums);
-            let (large, small, q) = (s.kinds[&(0, 11)], s.kinds[&(0, 12)], s.queues[0]);
+            let (queues, _) = queue_times(&mut s.spans.clone(), 1);
+            let (large, small, q) = (s.kinds[&(0, 11)], s.kinds[&(0, 12)], queues[0]);
             assert_eq!((large.1, small.1, q.lists, s.without), (2, 2, 2, 1));
             assert!(large.0 > small.0, "{large:?} {small:?}");
             assert!(q.busy >= large.0 && q.busy <= q.last - q.first, "{} of {}", q.busy, q.last - q.first);

@@ -325,8 +325,9 @@ pub(super) fn list_act(s: &mut State, act: u32) {
 /// RESET ALL TO PLAY DEFAULTS: every setting of this menu back to its default (the title's
 /// settings, the console and the start options); the game's saves, the menu's own look and the
 /// folders stay. The auto-detect mark goes too, so the next start offers its picks again (as
-/// Darner's reset, which deletes its settings file).
+/// Darner's reset, which deletes its settings file). Both files are kept as they were first ([`keep_before_reset`]).
 pub(super) fn reset_all(s: &mut State) {
+    let kept = keep_before_reset(&s.path);
     for o in 0..s.opts.len() {
         if s.opts[o].env.is_none() {
             let def = s.opts[o].def;
@@ -351,7 +352,32 @@ pub(super) fn reset_all(s: &mut State) {
     menu::set_value(s, rig::AUTO_KEY, None);
     menu::set_value(s, rig::OFFERED_KEY, None);
     tracing::info!("settings       menu: every setting reset to its default");
-    say(s, t("look.reset_all.done"));
+    match kept {
+        Ok(()) => say(s, &format!("{} {}", t("look.reset_all.done"), t("look.reset_all.kept"))),
+        Err(e) => {
+            tracing::warn!("settings       menu: the settings before the reset are not kept ({e})");
+            say(s, t("look.reset_all.done"));
+        }
+    }
+}
+
+/// `settings.ini` as it is becomes `settings-old.ini`, which the launcher keeps before a preset as well and can put back; and this menu's own file
+/// becomes `menu_style-old.ini`. A file that is not there yet has nothing to keep.
+fn keep_before_reset(settings: &Path) -> std::io::Result<()> {
+    let menu = super::menu_path(settings);
+    for (from, to) in [(settings, "settings-old.ini"), (menu.as_path(), "menu_style-old.ini")] {
+        match std::fs::read(from) {
+            Ok(bytes) => {
+                let to = from.with_file_name(to);
+                let new = to.with_extension("ini.new");
+                std::fs::write(&new, bytes)?;
+                std::fs::rename(&new, &to)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What RESET ALL makes option `key` (its choices' texts `choices`): `None` keeps the
@@ -366,11 +392,6 @@ fn reset_pick(key: &str, choices: &[&str]) -> Option<Option<usize>> {
         "upscaler_mode" => named("native"),
         _ => Some(None),
     }
-}
-
-/// The local time as a file name can hold it: `2026-11-27 23-45-10`.
-fn stamp() -> String {
-    crate::panels::f1::base::save_share::stamp()
 }
 
 /// EXPORT SAVE: the game's save into a new zip in `Saves`.
@@ -659,6 +680,8 @@ const OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// recorded ([`rig::OFFERED_KEY`] in the menu's own file) and the question never comes back; F1's
 /// AUTO-DETECT applies the picks later. Call before the console is chosen and before the
 /// settings file is read ([`super::load`]).
+// (Kept as Darner has it: no start calls it here yet.)
+#[allow(dead_code)]
 pub fn first_start_auto_detect(settings: &Path) {
     let values = super::menu_values(settings);
     if !offer_due(&values) || !can_ask() {
@@ -771,6 +794,8 @@ pub fn resolution_for_monitor((w, h): (u32, u32)) -> Option<&'static str> {
 /// The title's own default is 3840x2160 whatever the monitor: on a 2560x1440 one every frame
 /// was made at 4K and scaled down, and frame generation's pacing looked wrong (players' .02
 /// reports). The menu's `resolution_fitted` key keeps this to once.
+// (Kept as Darner has it: no start calls it here yet.)
+#[allow(dead_code)]
 pub fn fit_resolution_to_monitor(settings: &Path, series_s: bool, monitor: Option<(u32, u32)>) {
     let Some(monitor) = monitor else { return };
     if series_s || std::env::var_os("LARP_RESOLUTION").is_some_and(|v| !v.is_empty()) {
@@ -808,4 +833,29 @@ pub fn fit_resolution_to_monitor(settings: &Path, series_s: bool, monitor: Optio
 fn write_menu_values(settings: &Path, values: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
     let text: String = values.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     super::save(&super::menu_path(settings), &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_keeps_both_files_as_they_were() {
+        let dir = std::env::temp_dir().join(format!("tequila-before-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let read = |name: &str| std::fs::read(dir.join(name)).ok();
+        // Nothing there: nothing to keep, and no error.
+        keep_before_reset(&settings).unwrap();
+        assert_eq!((read("settings-old.ini"), read("menu_style-old.ini")), (None, None));
+        for text in [&b"\xef\xbb\xbf[picture]\r\nhdr = on ; mine\r\n"[..], b"[picture]\nhdr = off\n"] {
+            std::fs::write(&settings, text).unwrap();
+            std::fs::write(crate::panels::f1::menu_path(&settings), b"lighting = 3\n").unwrap();
+            keep_before_reset(&settings).unwrap();
+            assert_eq!(read("settings-old.ini").as_deref(), Some(text));
+            assert_eq!(read("menu_style-old.ini").as_deref(), Some(&b"lighting = 3\n"[..]));
+            assert_eq!(read("settings.ini").as_deref(), Some(text));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

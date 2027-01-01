@@ -11,12 +11,14 @@ pub(crate) mod building;
 pub(crate) mod f1;
 pub(crate) use f1::set_by_rows;
 mod figures;
+pub(crate) mod leave;
 mod limits;
 mod load;
 mod notice;
 mod overlay;
 mod page;
 mod paint;
+mod quick_card;
 pub(crate) mod tequila;
 pub(crate) mod trophy;
 pub(crate) mod waiting;
@@ -30,7 +32,7 @@ use tequila_input::{Asked, mnk, pad};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::{render, rows, screenshot, settings};
@@ -54,6 +56,11 @@ pub(crate) struct Pane {
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// How much there is of the figures: none, how fast the game runs, all.
 static FIGURES: AtomicU8 = AtomicU8::new(0);
+/// The key that goes through the sizes of the figures, by Windows' number for it (0: none), and whether F7 may change the camera: `overlay_key` and
+/// `first_person_key` in the settings.
+static OVERLAY_KEY: AtomicU8 = AtomicU8::new(USUAL_OVERLAY_KEY);
+const USUAL_OVERLAY_KEY: u8 = 0x78;
+static FIRST_PERSON_KEY: AtomicBool = AtomicBool::new(true);
 /// The size of the pictures the panels lie over: width, height.
 static PICTURE: AtomicU64 = AtomicU64::new(0);
 /// Something lies over them.
@@ -67,6 +74,8 @@ enum Event {
     Changed,
     /// A key went down or up.
     Key { vk: u8, down: bool },
+    /// One of the quick card's went down.
+    Card(u8),
     /// A pad asks for the menu, or to have it closed.
     Menu,
     /// The window is no longer in front: no key is held any more as far as it hears.
@@ -128,7 +137,13 @@ pub(crate) fn pc() -> String {
 
 /// The menu or the achievements' page is open: pads, keys and the mouse are its own.
 pub fn open() -> bool {
-    OPEN.load(Relaxed) || awards_page::is_open()
+    OPEN.load(Relaxed) || awards_page::is_open() || leave::is_open()
+}
+
+/// As if the player had opened the menu, or closed it.
+#[cfg(test)]
+pub(crate) fn pretend(open: bool) {
+    OPEN.store(open, Relaxed);
 }
 
 /// Whether there is anybody to paint panels and to close them again.
@@ -151,11 +166,26 @@ pub(crate) fn page_changed() {
     tell(Event::Page);
 }
 
+/// Whether this key is the performance overlay's.
+pub(crate) fn is_overlay_key(vk: usize) -> bool {
+    vk != 0 && vk == usize::from(OVERLAY_KEY.load(Relaxed))
+}
+
+/// Whether the key of a message is for the camera: F7, or what the player made it. (`first_person_key` frees F7 only.)
+pub(crate) fn is_first_person_key(wparam: usize, lparam: isize) -> bool {
+    (wparam != 0x76 || FIRST_PERSON_KEY.load(Relaxed)) && mnk::is_own_key(mnk::Own::FirstPerson, which(wparam, lparam))
+}
+
+/// Whether the overlay's key is for the overlay now: the imported menu keeps F1 to F4, and an open menu every key but those with an F.
+fn for_overlay(vk: usize, menu_open: bool, imported: bool) -> bool {
+    is_overlay_key(vk) && !(imported && (0x70..=0x73).contains(&vk)) && (!menu_open || (0x70..=0x7B).contains(&vk))
+}
+
 fn more_figures() {
     if !tequila::others() {
         return tequila::more_figures();
     }
-    FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
+    FIGURES.store(overlay::next_size(FIGURES.load(Relaxed)), Relaxed);
     tell(Event::Changed);
 }
 
@@ -175,12 +205,24 @@ pub(crate) fn asked(what: Asked) {
     }
 }
 
+fn hide_overlay_in_photo_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PHOTO_MODE_HIDE_OVERLAY").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn should_hide_panes(photo_mode: bool, menu_open: bool, hide_enabled: bool) -> bool {
+    hide_enabled && photo_mode && !menu_open
+}
+
 /// What lies over a picture of this size.
 pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
     let picture = u64::from(size[0]) << 32 | u64::from(size[1]);
     if PICTURE.load(Relaxed) != picture {
         PICTURE.store(picture, Relaxed);
         tell(Event::Changed);
+    }
+    if should_hide_panes(tequila_input::photo_mode(), open(), hide_overlay_in_photo_mode()) {
+        return Vec::new();
     }
     if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() }
 }
@@ -196,20 +238,43 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F2: usize = 0x71;
     const F3: usize = 0x72;
     const F4: usize = 0x73;
-    const F7: usize = 0x76;
     const F9: usize = 0x78;
     const F10: usize = 0x79;
     const F11: usize = 0x7A;
+    const F12: usize = 0x7B;
     const STILL_DOWN: isize = 1 << 30;
     if THREAD.get().is_none() {
         return false;
     }
     let again = lparam & STILL_DOWN != 0;
+    if !again && leave::is_open() && matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        tequila_input::note_keyboard_mouse();
+    }
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    // Let both key edges reach the mod, including system key messages.
+    if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+        && ours && !open()
+        && ((matches!(wparam, 0x77 | F9) && tequila_input::fastermp_keys())
+            || tequila_input::mod_key(wparam)
+            || (wparam == F4 && crate::mods::kerosene_menu()))
+    {
+        return false;
+    }
+    // (Behind the mods: their keys are theirs. The imported menu has no place for the card.)
+    if ours && !open() && !tequila::others()
+        && matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+        && let Some(pressed) = quick_card::wants(wparam, matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN), !again)
+    {
+        if let Some(vk) = pressed {
+            tell(Event::Card(vk));
+        }
+        return true;
+    }
     // (F1 to F4 are only the imported menu's.)
     let theirs = ours && tequila::others();
+    let overlays = for_overlay(wparam, open(), tequila::others());
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if theirs && wparam == F2 => {
             if !again {
@@ -224,7 +289,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F9 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && overlays => {
             if !again {
                 more_figures();
             }
@@ -245,8 +310,8 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         }
         // (With nothing to dismiss the key is the game's.)
         WM_KEYDOWN if ours && wparam == F11 && !again && tequila::dismiss() => true,
-        // (Also with the menu open.)
-        WM_KEYDOWN if ours && wparam == F7 && open() && !tequila::others() => {
+        // (Also with the menu open, whose keys are those without an F.)
+        WM_KEYDOWN if ours && (F1..=F12).contains(&wparam) && is_first_person_key(wparam, lparam) && open() && !tequila::others() => {
             if !again {
                 settings::change_first_person();
             }
@@ -262,7 +327,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F9 | F10) || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || overlays || wparam == F10 || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
             key(false);
             true
         }
@@ -287,7 +352,15 @@ pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
         return;
     }
     use f1::base::mouse;
-    if !tequila::others() && !awards_page::is_open() {
+    let leaving = leave::is_open();
+    if leaving {
+        match message {
+            WM_MOUSEMOVE => leave::pointer_moved(),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_MBUTTONDOWN | WM_XBUTTONDOWN => tequila_input::note_keyboard_mouse(),
+            _ => {}
+        }
+    }
+    if leaving || !tequila::others() && !awards_page::is_open() {
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK)
             && !mnk::capturing_rebind()
             && let Some(click) = tequila::click(window, lparam, matches!(message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK))
@@ -413,6 +486,9 @@ struct Panels {
     /// The frame rate is, while there are no figures.
     rate: Option<overlay::line::Line>,
     tequila: tequila::Tequila,
+    card: quick_card::Card,
+    /// The question before the game ends, as it was painted last.
+    leaving: leave::Shown,
     /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
     painted: [Option<Arc<Pane>>; 6],
     /// Tequila's, over them; and whether the renderer has not got them all yet.
@@ -474,17 +550,33 @@ impl Panels {
             _ => {}
         }
         let others = tequila::others();
+        let asks_to_leave = leave::is_open();
         if !others {
-            if let Some(Event::Click(click)) = &event {
+            if let Some(Event::Click(click)) = &event
+                && !asks_to_leave
+            {
                 self.tequila.clicked(*click);
             }
             self.tequila.turn(picture, now);
+            if let Some(Event::Card(vk)) = event {
+                self.card.key(vk);
+            }
+            self.card.turn(now);
         }
         let limits = others && rows::limits();
         let rate = others && figures == 0 && rows::fps_line();
         let another_kind = figures != self.figures || limits != self.limits || rate != self.rate.is_some();
         let figures_due = (figures > 0 || limits || rate) && (another || another_kind || self.next.is_none_or(|next| now >= next));
-        if awards_page::is_open() && !OPEN.load(Relaxed) {
+        let click = match event {
+            Some(Event::Click(click)) => Some(click),
+            _ => None,
+        };
+        if asks_to_leave {
+            let pads = tequila_input::pads_now();
+            self.pad = pads.buttons;
+            let held = wanted_of_pad(&pads);
+            self.leaving.ask(event_key.and_then(|(vk, again)| (!again).then_some(vk)), held, click, picture);
+        } else if awards_page::is_open() && !OPEN.load(Relaxed) {
             self.ask_awards(event_key, now);
         } else {
             self.ask_menu(asked);
@@ -493,11 +585,13 @@ impl Panels {
         let awards = awards_page::shown();
         let awards_changed = awards != self.awards || (awards.is_some() && (another || of_page));
         self.awards = awards;
+        let leave_changed = self.leaving.repaint(picture, another);
+        self.stale |= leave_changed;
         let menu = if others { f1::overlay::changed() } else { 0 };
         let menu_changed = std::mem::replace(&mut self.menu, menu) != menu || others && another && open();
         // (Without a picture nobody would see it: it waits.)
         let notice_changed = picture[0] != 0 && (self.notices.turn(now) || another);
-        if !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
+        if !leave_changed && !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
             return;
         }
         (self.figures, self.limits) = (figures, limits);
@@ -524,7 +618,7 @@ impl Panels {
         if !limits {
             self.painted[3] = None;
         }
-        if figures != 2 && !limits {
+        if figures == 0 && !limits {
             self.load = None;
         }
         if figures == 0 && !limits && !rate {
@@ -534,7 +628,7 @@ impl Panels {
             let all = figures == 2;
             let mut numbers = Figures::of_frames(&render::frames::last_minute());
             numbers.shown = render::frames::with_generated();
-            if all || limits {
+            if figures > 0 || limits {
                 self.load.get_or_insert_with(Load::default).fill(&mut numbers, now);
             }
             if let Some(line) = &mut self.rate {
@@ -565,7 +659,7 @@ impl Panels {
         if !std::mem::take(&mut self.stale) {
             return;
         }
-        let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).cloned().collect();
+        let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).chain(self.leaving.pane()).cloned().collect();
         panes.extend(self.trophies.pane(&panes, self.picture));
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
@@ -666,6 +760,42 @@ mod tests {
         assert!([0x70, 0x79].iter().all(|&key| !message(WM_KEYDOWN, key, 0)) && !open());
         asked(Asked::Menu);
         assert!(!open());
+    }
+
+    #[test]
+    fn the_overlays_key_is_the_one_chosen_and_f7_can_be_freed() {
+        use larp_game::settings::Target;
+        const F7: usize = 0x76;
+        const F9: usize = 0x78;
+        const PAGE_UP: usize = 0x21;
+        let _one = settings::alone();
+        let key = |vk: Option<f64>| tequila::settings_are(Target::OverlayKey, vk);
+        assert!(is_overlay_key(F9) && !is_overlay_key(F7) && is_first_person_key(F7, 0) && !is_first_person_key(F9, 0));
+        key(Some(F7 as f64));
+        assert!(is_overlay_key(F7) && !is_overlay_key(F9), "F9 is free");
+        assert!(for_overlay(F7, true, false) && for_overlay(F7, false, true));
+        // The menu turns its pages with these.
+        key(Some(PAGE_UP as f64));
+        assert!(for_overlay(PAGE_UP, false, false) && !for_overlay(PAGE_UP, true, false));
+        // The imported menu has its own F1 to F4.
+        key(Some(f64::from(0x70)));
+        assert!(for_overlay(0x70, false, false) && !for_overlay(0x70, false, true));
+        key(Some(0.0));
+        assert!((0..=0xff).all(|vk| !is_overlay_key(vk)), "no key at all");
+        key(None);
+        assert!(is_overlay_key(F9));
+        tequila::settings_are(Target::FirstPersonKey, Some(0.0));
+        assert!(!is_first_person_key(F7, 0));
+        tequila::settings_are(Target::FirstPersonKey, None);
+        assert!(is_first_person_key(F7, 0));
+    }
+
+    #[test]
+    fn hides_passive_overlay_in_photo_mode_only_when_no_menu_is_open() {
+        assert!(should_hide_panes(true, false, true));
+        assert!(!should_hide_panes(true, true, true));
+        assert!(!should_hide_panes(false, false, true));
+        assert!(!should_hide_panes(true, false, false));
     }
 
     #[test]

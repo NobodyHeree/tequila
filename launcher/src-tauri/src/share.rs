@@ -18,18 +18,31 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 const MAX_SETTINGS: usize = 1000;
 
 /// Launch options that describe this PC rather than a taste: the display,
-/// what the player owns, a local path and one-time migration flags.
+/// what the player owns, a local path, where updates come from and one-time
+/// migration flags.
 const LOCAL_LAUNCH: &[&str] = &[
     "engine",
     "resolution",
+    "display",
     "ultrawide",
+    "amdFoliageFix",
+    "rdna2ShadowFix",
+    "fsrFgMotion",
+    "waterSparkles",
+    "memoryGovernor",
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",
+    "xemfgStandalone",
+    "fgBeforeXemfg",
+    "dlssInt8FgEngine",
+    "allowDevUpdates",
+    "debugVars",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",
     "consoleReviewed",
+    "devUpdatesReviewed",
 ];
 
 /// `settings.ini` keys tied to the monitor.
@@ -208,7 +221,10 @@ pub fn import(base: &Path, path: &Path, data_dir: &Path, config: Config) -> Resu
     let mut backup = serde_json::to_vec_pretty(&config)?;
     backup.push(b'\n');
     settings::atomic_write(&base.join("launcher-config-before-import.json"), &backup)?;
-    let values = settings::save_with_backup(data_dir, &changes)?;
+    let mut values = settings::save_with_backup(data_dir, &changes)?;
+    if settings::take_over_rr_force(data_dir, &mut next.launch)? {
+        values = settings::load(data_dir)?;
+    }
     next.save(base)?;
     Ok(Imported {
         config: next,
@@ -308,6 +324,15 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_file_never_changes_where_updates_come_from() {
+        for allow in [false, true] {
+            let mine = LaunchOptions { allow_dev_updates: allow, ..LaunchOptions::default() };
+            let incoming = Map::from_iter([("allowDevUpdates".to_owned(), Value::Bool(!allow))]);
+            assert_eq!(merge_launch(&mine, &incoming).unwrap(), (mine, 0));
+        }
+    }
+
+    #[test]
     fn import_backs_up_and_keeps_this_pcs_display() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
@@ -336,5 +361,20 @@ mod tests {
         assert!(base.join("launcher-config-before-import.json").is_file());
         let saved: Config = serde_json::from_slice(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(saved.launch.rt, "off");
+    }
+
+    #[test]
+    fn export_and_import_keep_display_monitor_local() {
+        let mut theirs = LaunchOptions::default();
+        theirs.display = "3".into();
+        let file = build(&theirs, &Values::new()).unwrap();
+        assert!(!file.launch.contains_key("display"));
+
+        let mut mine = LaunchOptions::default();
+        mine.display = "2".into();
+        let incoming = Map::from_iter([("display".to_owned(), Value::String("4".into()))]);
+        let (merged, taken) = merge_launch(&mine, &incoming).unwrap();
+        assert_eq!(taken, 0);
+        assert_eq!(merged.display, "2");
     }
 }

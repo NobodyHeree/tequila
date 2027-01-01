@@ -257,7 +257,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_scale"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+path_tracing", "+standalone_rtao", "+rr_preset", "reflection_quality", "full_reflections", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -265,7 +265,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.effects",
-                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+heat_haze", "+weather"],
+                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+heat_haze", "+fog_filter", "yellow_filter", "+weather"],
             ),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -318,12 +318,15 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
-            ("look.section.output", &["+display_mode", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.output", &["+display_mode", "+hdr", "+dolby_vision", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side"]),
-            ("look.section.achievements", &["+achievements", "+pause_entries"]),
+            ("look.section.achievements", &["+achievements"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
-            ("look.section.sound", &["+dsp_gain"]),
+            (
+                "look.section.sound",
+                &["+audio_device", "+audio_volume", "+audio_mute_background", "+audio_speakers", "+audio_latency", "+audio_cores", "+audio_realtime", "+dsp_gain"],
+            ),
         ],
     ),
     (
@@ -382,6 +385,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+ds_lightbar",
                     "+ds_haptics",
                     "+haptics_gain",
+                    "+haptics_boost",
+                    "+ds_trigger_boost",
+                    "+ds_touchpad",
+                    "+ds_touch_speed",
+                    "+pad_background",
                     "+generic_pads",
                     "*pad_map",
                     "+hid_pads",
@@ -1190,10 +1198,10 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Opt(o)=>matches!(s.opts[o].def.key,
                         "resolution"|"frame_rate"|"frame_generation"|"reflex"|"upscaler"|"upscaler_mode"|
                         "upscaler_sharpening"|"texture_detail"|"sharper_textures"|"motion_blur"|"exposure"|"color_temperature"|
-                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"scaling_mode")
+                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"full_reflections"|"scaling_mode")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"path_tracing"|"standalone_rtao"|"sharpener"|"shadow_lift"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_layout"|"menu_graphs"),
@@ -1883,7 +1891,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         }
         // (PRESETS is stepped and applied by its own keys.)
         Item::Start(i) if super::picture::is_preset(i) => None,
-        Item::Start(i) if !super::extra::fixed(i) && waiting(s, i).is_none() => Some((super::extra::STARTS[i].values.len(), super::picture::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) && waiting(s, i).is_none() => Some((super::extra::values(i).len(), super::picture::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -2648,8 +2656,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = waiting(s, i).map(|n| t(n).to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
+                let n = super::extra::values(i).len();
+                let now = super::extra::current(s, i).min(n - 1);
                 let default = if super::extra::STARTS[i].key == "vehicle_auto_center"
                     && mouse::profile() == mouse::Profile::Darner { 2 } else { 0 };
                 let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
@@ -3121,7 +3129,7 @@ fn view(s: &State) -> View {
                     let r = neural::row(k);
                     Line::Row {
                         label: neural::label(k), value: r.values[r.at].clone(), values: r.values,
-                        control: if matches!(k, "enabled" | "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
+                        control: if matches!(k, "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
                     }
                 }
                 Item::Heap => {
@@ -3142,11 +3150,11 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::shown(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
+                    let values: Vec<String> = super::extra::values(i).iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
+                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values.get(at).or(values.first()).cloned().unwrap_or_default() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
@@ -3436,7 +3444,7 @@ fn view(s: &State) -> View {
             if super::extra::follows_controller(i) {
                 notes.push(t("look.start.follows_controller").to_owned());
             } else if super::extra::fixed(i) {
-                notes.push(crate::panels::f1::base::core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+                notes.push(crate::panels::f1::base::core::i18n::format("look.start.fixed_by", &[&o.first.map(crate::settings::variable).unwrap_or("")]));
             }
             if o.key == "controls" {
                 // Darner's fourth value, which the row's text came before.
@@ -3457,16 +3465,13 @@ fn view(s: &State) -> View {
             if o.key == "mouse_capture" && !mouse::live_enabled() {
                 notes.push(t("look.mouse_capture.needs_mnk").to_owned());
             }
-            if o.key == "pause_entries" && crate::panels::f1::base::achievements::pause::changed_by_another() {
-                notes.insert(0, t("look.start.pause_entries.changed").to_owned());
-            }
             if let Some(note) = waiting(s, i) {
                 notes = vec![t(note).to_owned()];
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::picture::value_name(o.key, v.0, v.1), j == at)).collect(),
+                super::extra::values(i).iter().enumerate().map(|(j, v)| (super::picture::value_name(o.key, v.0, v.1), j == at)).collect(),
                 notes,
             )
         }
@@ -3626,7 +3631,7 @@ fn view(s: &State) -> View {
         if let Item::Opt(o)=item {
             let impact=match s.opts[o].def.key {
                 "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("High"),
-                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"=>Some("Medium"),
+                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"|"full_reflections"=>Some("Medium"),
                 "exposure"|"color_temperature"|"gamma"|"upscaler_sharpening"=>Some("Low"),
                 _=>None,
             };
@@ -3906,7 +3911,8 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         "upscaler_mode" => {
             let r = match &opt.env {
                 Some((_, v)) => *v,
-                None => pick.map_or(0.5, |i| opt.def.choices[i].value),
+                // (Two thirds if nothing is chosen: `render::upscaler`.)
+                None => pick.map_or(2.0 / 3.0, |i| opt.def.choices[i].value),
             };
             let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
             Some((side(w), side(h)))
@@ -3924,6 +3930,8 @@ const PROBE: (u32, u32) = (1280, 720);
 
 /// Opens the menu where it was (the pause menu's Darner menu entry,
 /// `crate::panels::f1::base::achievements::pause`).
+// (The pause menu has no such entry here yet.)
+#[allow(dead_code)]
 pub(super) fn open_from_pause(s: &mut State) {
     menu::open_now(s);
     settle_top(s);

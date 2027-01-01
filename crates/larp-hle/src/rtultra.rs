@@ -45,6 +45,8 @@ const PROBE_CLAMP: usize = 0x06B4_DC88;
 // `apps/larp/src/gi_ultra.rs` repairs). Each row's +0x00 is its Screen Probes spacing.
 const GI_ROWS: usize = Q3 - 3 * 0x100;
 const GI_ROW: usize = 0x100;
+// A row's three switches for the half grid, one for each kind of surface (`apps/larp/src/gi_ultra.rs` clears them).
+const HALF_GRID: usize = 0x20;
 // 250 ms worker ticks a spacing mismatch must last before it is reported (2 s), so a
 // renderer reset caught between the tier write and the Screen Probes reset never counts.
 const SPACING_STRIKES: u32 = 8;
@@ -267,6 +269,7 @@ fn experimental_asked() -> bool {
 static EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
 static Q3_READY: AtomicBool = AtomicBool::new(false);
 static UPSCALE_OK: AtomicBool = AtomicBool::new(false);
+static ULTRA_ATLAS: AtomicBool = AtomicBool::new(false);
 
 /// Whether experimental ray tracing (Q2+) is active.
 pub fn experimental() -> bool {
@@ -417,6 +420,20 @@ fn spacing_strike(drifting: bool, strikes: &AtomicU32, said: &AtomicBool) -> boo
     strikes.fetch_add(1, Relaxed) + 1 >= SPACING_STRIKES && !said.swap(true, Relaxed)
 }
 
+/// Whether the running tier traces its reflections on half the grid, so that they have to be made larger. Full-detail
+/// reflections take the half grid from the tiers below Ultra: enlarged all the same, they break apart.
+///
+/// # Safety
+/// `base` is the mapped title image.
+unsafe fn half_grid_traced(base: usize) -> bool {
+    let tier: i32 = unsafe { read(base, GI_TIER) };
+    match usize::try_from(tier) {
+        // SAFETY: a row of the title's own table.
+        Ok(row @ 0..=3) => unsafe { read::<[u8; 12]>(base, GI_ROWS + row * GI_ROW + HALF_GRID) != [0; 12] },
+        _ => true,
+    }
+}
+
 unsafe fn sync_upscale(base: usize) {
     // Beer RR: the title's upscale store is patched off; its reflections stay full resolution.
     if crate::rrtitle::armed() {
@@ -425,8 +442,7 @@ unsafe fn sync_upscale(base: usize) {
     }
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
-            let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
+            write(base, SR_UPSCALE, u8::from(half_grid_traced(base)));
         }
     }
 }
@@ -450,6 +466,30 @@ unsafe fn write_q2_row(base: usize, atlas_32: bool) {
         if atlas_32 {
             write(base, Q2 + PROBE_ATLAS, 32i32);
         }
+    }
+}
+
+/// `LARP_RT_GI_ULTRA=1` unlocks GI Ultra; read as the settings clamp reads it.
+fn parse_gi_ultra(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Narrows the Ultra row's probe atlas from retail 32 to 16, which keeps interior mirrors
+/// intact. Only GI Ultra reads this row. Any other value is left alone.
+unsafe fn narrow_q3_atlas(base: usize, atlas_32: bool) {
+    unsafe {
+        if !atlas_32 && read::<i32>(base, Q3 + PROBE_ATLAS) == 32 {
+            write(base, Q3 + PROBE_ATLAS, 16i32);
+        }
+    }
+}
+
+/// Keeps the narrow atlas for GI Ultra without experimental RT. SR reset applies it again.
+/// `q3_check_follows`: experimental RT still has to see retail's 32, so leave the write to later.
+unsafe fn arm_ultra_atlas(base: usize, gi_ultra: bool, q3_check_follows: bool, atlas_32: bool) {
+    ULTRA_ATLAS.store(gi_ultra, Relaxed);
+    if gi_ultra && !q3_check_follows {
+        unsafe { narrow_q3_atlas(base, atlas_32) };
     }
 }
 
@@ -484,6 +524,8 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
         guard_q3(base);
         if Q3_READY.load(Relaxed) {
             write_q3_row(base);
+        } else if ULTRA_ATLAS.load(Relaxed) {
+            narrow_q3_atlas(base, probe_atlas_32_enabled());
         }
         sync_upscale(base);
     }
@@ -541,6 +583,9 @@ pub fn install(base: usize) {
     let m = mode();
     let rr_override = m == 0 && !explicit_mode_configured() && rr_denoiser() != RrDenoiser::Stock;
     let q2plus = experimental_asked();
+    let gi_ultra = parse_gi_ultra(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref());
+    // SAFETY: the title's table, before it runs.
+    unsafe { arm_ultra_atlas(base, gi_ultra, q2plus && reset.is_ok(), probe_atlas_32_enabled()) };
     if m == 0 && !rr_override && !q2plus {
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
@@ -827,6 +872,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reflections_are_enlarged_only_where_the_running_tier_halves_them() {
+        const HALVED: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        // The part of the title's data from the table to the running tier's number.
+        let mut data = vec![0u8; GI_TIER + 4 - GI_ROWS];
+        let base = (data.as_mut_ptr() as usize).wrapping_sub(GI_ROWS);
+        let traced = |data: &mut Vec<u8>, tier: i32| {
+            data[GI_TIER - GI_ROWS..].copy_from_slice(&tier.to_le_bytes());
+            // SAFETY: the rows and the tier lie in `data`.
+            unsafe { half_grid_traced(base) }
+        };
+        for row in 0..3 {
+            data[row * GI_ROW + HALF_GRID..][..12].copy_from_slice(&HALVED);
+        }
+        // The title's own table: all but Ultra.
+        assert_eq!([0, 1, 2, 3].map(|tier| traced(&mut data, tier)), [true, true, true, false]);
+        // Full-detail reflections: none.
+        (0..3).for_each(|row| data[row * GI_ROW + HALF_GRID..][..12].fill(0));
+        assert_eq!([0, 1, 2, 3].map(|tier| traced(&mut data, tier)), [false; 4]);
+        assert!(traced(&mut data, 4) && traced(&mut data, -1));
+    }
+
+    #[test]
     fn preset_log_name_covers_all_parsed_modes() {
         for raw in ["off", "crisp", "max", "raw", "rr", "auto"] {
             let mode = parse_mode(Some(raw));
@@ -998,6 +1065,28 @@ mod tests {
             patch_probe_latch(site as usize);
             assert_eq!(site.read(), PROBE_LATCH_NEW);
             VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn gi_ultra_gets_the_narrow_atlas_without_experimental_rt() {
+        let mut rows = vec![0u32; (Q3 + 0x100 - Q2) / 4];
+        let base = rows.as_mut_ptr() as usize - Q2;
+        let gi_ultra = parse_gi_ultra(Some("1"));
+        let experimental = experimental_for(Some("0"), None);
+        assert!(gi_ultra && !experimental);
+        unsafe {
+            write(base, Q2 + 0x40, 24i32);
+            write(base, Q3 + PROBE_ATLAS, 32i32);
+            write(base, Q3_CAPS[0], 16i32);
+            arm_ultra_atlas(base, parse_gi_ultra(None), experimental, false);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
+            arm_ultra_atlas(base, gi_ultra, experimental, true);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
+            arm_ultra_atlas(base, gi_ultra, experimental, false);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 16);
+            assert_eq!(read::<i32>(base, Q2 + 0x40), 24);
+            assert_eq!(read::<i32>(base, Q3_CAPS[0]), 16);
         }
     }
 

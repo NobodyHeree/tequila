@@ -14,12 +14,16 @@
 // Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): guards freed composite child
 // entities against null-vtable dereferences (`LARP_CHILD_GUARD=0` disables).
 pub mod crashguard;
+// From larp-more-better v0.9.1 (GPL-3.0-or-later): "Exit Game" in the title's own pause menu.
+pub mod exit_game;
 pub mod firstperson;
 mod host;
 pub mod joinwake;
+pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
+pub mod color_filter;
 pub mod population;
 mod registry;
 pub mod rainrange;
@@ -34,6 +38,7 @@ pub mod repairguard;
 // roughness/remap vectors, SR_UPSCALE/GI tier sync, SR_DESTROY double free) and opt-in RT tuning.
 pub mod rtultra;
 pub mod runtime;
+mod scripthook;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.

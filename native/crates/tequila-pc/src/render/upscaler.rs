@@ -7,7 +7,7 @@
 //! holds what the reset let go of. The upscaler itself is told anew by every reset, so a change of it is only a context of another kind
 //! ([`super::dlss`]). All from Darner's `dlss.rs` (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::Hooks;
@@ -67,6 +67,41 @@ static ASKED: AtomicU32 = AtomicU32::new(NOTHING);
 static ASKED_PART: AtomicU32 = AtomicU32::new(PART.to_bits());
 /// What the engine was told; nothing before it asks.
 static TAKEN: Mutex<Option<Choice>> = Mutex::new(None);
+
+/// Whether what the engine was told leaves DLSS out. Ray Reconstruction asks for every draw, so this is beside [`TAKEN`], without its lock.
+struct LeftOut(AtomicBool);
+
+impl LeftOut {
+    /// Before the engine has asked, nobody is left out.
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn told(&self, who: Who) {
+        self.0.store(who != Who::Dlss, Relaxed);
+    }
+
+    fn dlss_stands_in(&self) {
+        self.0.store(false, Relaxed);
+    }
+
+    fn may_be_dlss(&self) -> bool {
+        !self.0.load(Relaxed)
+    }
+}
+
+static DLSS_LEFT_OUT: LeftOut = LeftOut::new();
+
+/// Whether DLSS may make the picture: it was chosen, it stands in, or the engine has not asked yet.
+#[inline]
+pub(super) fn may_be_dlss() -> bool {
+    DLSS_LEFT_OUT.may_be_dlss()
+}
+
+/// DLSS makes the picture after all: the context of the chosen one could not be made.
+pub(super) fn dlss_stands_in() {
+    DLSS_LEFT_OUT.dlss_stands_in();
+}
 
 /// An upscaler by its number in the settings (none: the best there is).
 pub(crate) fn ask(which: Option<u32>) {
@@ -134,7 +169,11 @@ fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 }
 
 fn taken() -> Choice {
-    *held(&TAKEN).get_or_insert_with(asked)
+    *held(&TAKEN).get_or_insert_with(|| {
+        let choice = asked();
+        DLSS_LEFT_OUT.told(choice.who);
+        choice
+    })
 }
 
 /// How much of the output's width and height the engine draws for its own upscaler, as the bits of a number.
@@ -180,7 +219,8 @@ pub(crate) fn frame_begins() {
     let request = REQUEST.load(Relaxed);
     let Some(taken) = *held(&TAKEN) else { return };
     let (wish, mut since) = (asked(), held(&SINCE));
-    if wish == taken || request == 0 {
+    let pt_reset = super::pt::needs_reset();
+    if (wish == taken && !pt_reset) || request == 0 {
         *since = None;
         return;
     }
@@ -221,7 +261,7 @@ const GRID: i32 = 16;
 /// It counts so many of them in a row. Beyond pixel 4096 nothing is lit: at 5120 the right side had no lamps.
 const SQUARES: i32 = 256;
 
-/// With the settings of the smaller console (`LARP_CONSOLE=series-s`) the engine draws as much as is shown, or nearly, only for DLSS, only at all of it,
+/// With the settings of the smaller console (`LARP_CONSOLE=series-s`) the engine draws as much as is shown, or nearly, for DLAA and FSR Native AA at full scale,
 /// and only for these outputs; else two thirds.
 const WHOLE: [[i32; 2]; 7] = [[1280, 720], [1280, 800], [1664, 936], [1680, 1050], [1920, 1080], [1920, 1200], [2560, 1440]];
 
@@ -231,17 +271,21 @@ fn small() -> bool {
 }
 
 fn for_console(small: bool, who: Who, output: [i32; 2], part: f32) -> f32 {
-    let whole = part == 1.0 && who == Who::Dlss && WHOLE.contains(&output);
+    let whole = part == 1.0 && matches!(who, Who::Dlss | Who::Fsr) && WHOLE.contains(&output);
     if small && part >= 0.98 && !whole { PART } else { part }
 }
 
 /// How large the engine draws for an output so large. (All of it from Tequila's `dlss.rs`, the most that is lit after larp-more-better v0.6.3.)
 fn drawn(who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
-    let part = for_console(small(), who, output, part);
+    drawn_for_console(small(), who, output, part)
+}
+
+fn drawn_for_console(series_s: bool, who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
+    let part = for_console(series_s, who, output, part);
     // One part for both sides, so that the picture keeps its shape.
     let part = part.min((SQUARES * GRID) as f32 / output[0].max(output[1]).max(1) as f32);
-    // (DLSS at the full size takes the output as it is, 1080 lines too.)
-    let unit = if who == Who::Dlss && part == 1.0 { 1 } else { GRID };
+    // Native AA takes the output as it is, including 1080 lines.
+    let unit = if matches!(who, Who::Dlss | Who::Fsr) && part == 1.0 { 1 } else { GRID };
     output.map(|n| ((f64::from(n) * f64::from(part) / f64::from(unit)).round() as i32).min(n / unit).max(1) * unit)
 }
 
@@ -270,9 +314,14 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
 extern "system" fn resetting() {
     let wish = asked();
     let was = held(&TAKEN).replace(wish);
+    DLSS_LEFT_OUT.told(wish.who);
+    super::rr::sync_glass_rays();
     if was != Some(wish) {
         DRAWN.store(0, Relaxed);
         tracing::info!("upscaler: from now on {wish}");
+    }
+    if super::pt::watching() {
+        super::pt::on_frame_reset(wish.who == Who::Dlss && super::rr::on());
     }
     // SAFETY: the function whose place this took; it takes nothing and answers nothing.
     let engine: extern "system" fn() = unsafe { std::mem::transmute(RESET.load(Acquire)) };
@@ -317,9 +366,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dlss_is_left_out_only_while_another_makes_the_picture() {
+        let left = LeftOut::new();
+        assert!(left.may_be_dlss(), "nothing was told yet");
+        for who in [Who::Own, Who::Fsr, Who::Xess] {
+            left.told(who);
+            assert!(!left.may_be_dlss(), "{who:?}");
+            left.told(Who::Dlss);
+            assert!(left.may_be_dlss(), "back from {who:?}");
+        }
+        // FSR's context could not be made: DLSS does it until the next reset tells otherwise.
+        left.told(Who::Fsr);
+        left.dlss_stands_in();
+        assert!(left.may_be_dlss());
+        left.told(Who::Fsr);
+        assert!(!left.may_be_dlss());
+    }
+
+    #[test]
     fn sizes_are_in_full_squares_and_never_more_than_the_output_or_what_can_be_lit() {
         let two_thirds = 2.0 / 3.0;
-        assert_eq!([Who::Dlss, Who::Fsr].map(|who| drawn(who, [1920, 1080], 1.0)), [[1920, 1080], [1920, 1072]]);
+        assert_eq!([Who::Dlss, Who::Fsr].map(|who| drawn(who, [1920, 1080], 1.0)), [[1920, 1080], [1920, 1080]]);
         assert_eq!(drawn(Who::Dlss, [3840, 2160], two_thirds), [2560, 1440]);
         assert_eq!(drawn(Who::Dlss, [3840, 2160], 0.77), [2960, 1664]);
         assert_eq!(drawn(Who::Dlss, [3440, 1440], 0.58), [2000, 832]);
@@ -331,7 +398,20 @@ mod tests {
     fn the_smaller_console_draws_the_whole_picture_only_for_some() {
         let dlss = |small, output, part| for_console(small, Who::Dlss, output, part);
         assert_eq!([dlss(true, [2560, 1440], 1.0), dlss(true, [3840, 2160], 1.0), dlss(true, [2560, 1440], 0.99), dlss(true, [2560, 1440], 0.77)], [1.0, PART, PART, 0.77]);
-        assert_eq!([for_console(true, Who::Fsr, [2560, 1440], 1.0), dlss(false, [3840, 2160], 1.0)], [PART, 1.0]);
+        assert_eq!([for_console(true, Who::Fsr, [2560, 1440], 1.0), dlss(false, [3840, 2160], 1.0)], [1.0, 1.0]);
+    }
+
+    #[test]
+    fn fsr_native_is_full_size_and_quality_is_unchanged() {
+        for small in [true, false] {
+            for size in WHOLE {
+                assert_eq!(drawn_for_console(small, Who::Fsr, size, 1.0), size);
+            }
+            assert_eq!(drawn_for_console(small, Who::Fsr, [2560, 1440], PART), [1712, 960]);
+            assert_eq!(drawn_for_console(small, Who::Fsr, [2560, 1440], 0.77), [1968, 1104]);
+        }
+        assert_eq!(for_console(true, Who::Fsr, [3840, 2160], 1.0), PART);
+        assert_eq!(for_console(true, Who::Xess, [2560, 1440], 1.0), PART);
     }
 
     #[test]

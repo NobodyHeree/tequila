@@ -203,10 +203,27 @@ const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("982f3cccd5c04294.compute"),
     promotion_contract!("ab5455fc6abb804f.compute"),
     promotion_contract!("be6ce5d849d51127.compute"),
+    promotion_contract!("d9978c76c746d809.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
+
+/// The two halves of the fog and cloud reconstruction, which run on tiles side by side and write
+/// the same textures (`ReconstructRaymarchClassifiedFull` and `..NoAlpha`). Up to v0.7.1 the first
+/// one's `.tuavs` had six of its nine outputs exchanged: stair-stepped blocks in the sky (#91). A
+/// `shader-replace` folder left from then beside a newer executable brought them back unnoticed,
+/// as the register shapes are right. `LARP_FOG_TARGETS=0` takes such a folder as it is.
+const FOG_PAIR: [&str; 2] = ["982f3cccd5c04294.compute", "d9978c76c746d809.compute"];
+
+fn fog_contract_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FOG_TARGETS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 /// A usable file of the folder.
 struct File {
@@ -369,6 +386,9 @@ impl File {
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
             return Ok(());
         };
+        if FOG_PAIR.contains(&stem) && !fog_contract_on() {
+            return Ok(());
+        }
         let (shift, roots) = srvs_of(srvs)?;
         let (table_shift, tables) = tsrvs_of(tsrvs)?;
         let (uav_shift, uavs) = tuavs_of(tuavs)?;
@@ -430,9 +450,17 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
-// The same shadow for tiles with coloured casters, as long a program. The drivers
-// above have not compiled it yet, so its translation runs on those hosts.
-const SHADOW_ALPHA: ReplacementKey = (ReplacementHash(0xab54_55fc_6abb_804f), "compute");
+// The other three that draw the edge of the sun's shadow by tiles, as long
+// programs. Their translations run on the hosts above. The drivers' compiler
+// does not get through 922e1d0ee1e19a85 and be6ce5d849d51127: it was still at
+// both after 17 minutes, until the memory was gone, so the shaders were never
+// prepared (RTX 5060 Laptop with 616.92, RTX 5070 Ti with 616.56).
+// ab5455fc6abb804f, for tiles with coloured casters, is held back with them.
+const SHADOW_TRANSLATED: [ReplacementHash; 3] = [
+    ReplacementHash(0xab54_55fc_6abb_804f),
+    ReplacementHash(0x922e_1d0e_e1e1_9a85),
+    ReplacementHash(0xbe6c_e5d8_49d5_1127),
+];
 
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
@@ -872,7 +900,7 @@ impl Replacements {
         ) {
             return None;
         }
-        if key == SHADOW_ALPHA && use_od {
+        if use_od && key.1 == "compute" && SHADOW_TRANSLATED.contains(&key.0) {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -1250,8 +1278,40 @@ fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Re
     // pipelines once DLSS Ray Reconstruction has upscaled a frame: without it nothing of them
     // runs and no pipeline, root signature or warm-manifest digest changes.
     let mode = crate::raw_shadows::mode();
+    if bundled && crate::leaf_shadows::asked() {
+        let stand = with_leaves(&mut files);
+        tracing::info!("the sun's shadows of leaves are the PS5 Pro's in {stand} programs (LARP_PRO_LEAF_SHADOWS)");
+    }
     let _ = RAW.set(raw_versions(dir, bundled, &files, |group| mode.covers(group)));
     Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
+}
+
+/// Puts the programs of [`crate::leaf_shadows`] in the place of the folder's, with all that is declared beside those. One that the folder has not, or
+/// that binds anything else there, is left. How many there are.
+fn with_leaves(files: &mut HashMap<ReplacementKey, File>) -> usize {
+    let mut stand = 0;
+    for (hash, code) in crate::leaf_shadows::LEAVES {
+        let Some(file) = files.get_mut(&(ReplacementHash(hash), "compute")) else { continue };
+        match load_bytes(&file.path, code.to_vec(), true) {
+            Ok((_, new)) if same_bindings(&new.bindings, &file.bindings) => {
+                file.bytes = new.bytes;
+                file.digest_set = false;
+                stand += 1;
+            }
+            Ok(_) => tracing::warn!(file = %file.path.display(), "it binds other things than its version for leaves, and stays"),
+            Err(why) => tracing::warn!("the version of {hash:016x} for leaves: {why}"),
+        }
+    }
+    stand
+}
+
+fn same_bindings(a: &[Binding], b: &[Binding]) -> bool {
+    let list = |of: &[Binding]| {
+        let mut all: Vec<_> = of.iter().map(|b| (b.kind, b.space, b.lower, b.upper, b.resource_kind)).collect();
+        all.sort_unstable();
+        all
+    };
+    list(a) == list(b)
 }
 
 /// A raw version of a shadow program (`crate::raw_shadows`) and whether a replacement in the
@@ -2309,6 +2369,34 @@ mod tests {
     use std::sync::OnceLock;
 
     #[test]
+    fn leaves_take_the_place_of_those_that_bind_the_same() {
+        let leaves = crate::leaf_shadows::LEAVES;
+        let read = |hash: u64, code: &[u8]| super::load_bytes(&std::path::PathBuf::from(format!("{hash:016x}.compute.dxil")), code.to_vec(), true).unwrap();
+        // The folder as the build makes it, where it is there: every one stands, and what is declared beside them stays.
+        let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        if built.join("1250dc0656b3c091.compute.dxil").is_file() {
+            let mut files = super::read(&built, true).unwrap().files;
+            let before: std::collections::HashMap<_, _> = files.iter().map(|(k, f)| (*k, (f.bytes.clone(), f.views.len(), f.interface.is_some()))).collect();
+            assert_eq!(super::with_leaves(&mut files), leaves.len());
+            for (key, file) in &files {
+                let (bytes, views, interface) = &before[key];
+                let leaf = leaves.iter().find(|l| key.1 == "compute" && l.0 == key.0.0);
+                assert_eq!(file.bytes, leaf.map_or(&bytes[..], |l| l.1));
+                assert_eq!((file.views.len(), file.interface.is_some()), (*views, *interface));
+                assert!(leaf.is_none() || *bytes != file.bytes);
+            }
+        }
+        // Another program under one of the names, which binds other things, stays; and none is added.
+        let (hash, other) = (leaves[0].0, leaves[1].1);
+        let (_, mut file) = read(hash, other);
+        file.bindings.pop();
+        let mut files = std::collections::HashMap::from([((ReplacementHash(hash), "compute"), file)]);
+        assert_eq!(super::with_leaves(&mut files), 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.values().next().unwrap().bytes, other);
+    }
+
+    #[test]
     fn wave7_compute_is_nvidia_only() {
         use super::{WAVE7_NVIDIA, host_allows};
         assert!(host_allows(WAVE7_NVIDIA, true, 32));
@@ -2988,6 +3076,70 @@ mod tests {
         }
     }
 
+    /// The sky's stair-stepped blocks (#91): a `.tuavs` of v0.7.1 has every register and shape
+    /// right, and only the entries exchanged. The executable must not take it.
+    #[test]
+    fn a_fog_map_left_from_v071_is_refused() {
+        let (stem, [cbvs, srvs, tsrvs, _]) =
+            super::PROMOTIONS.iter().find(|(stem, _)| *stem == "d9978c76c746d809.compute").unwrap();
+        let mut file = test_file(1);
+        file.path = format!("{stem}.dxil").into();
+        file.cbvs = super::cbvs_of(cbvs).unwrap();
+        let (shift, roots) = super::srvs_of(srvs).unwrap();
+        (file.srv_shift_dword, file.srvs) = (Some(shift), roots);
+        (file.tsrv_shift_dword, file.tsrvs) = super::tsrvs_of(tsrvs).unwrap();
+        file.tuavs = [17, 21, 22, 20, 18, 19, 24, 23, 25].into_iter().enumerate().map(|(u, entry)| (u as u8, 1, entry, 2)).collect();
+        assert!(file.validate_contract().unwrap_err().contains("differ from the bundled shader"));
+        file.tuavs = (0..9).map(|u| (u, 1, 17 + u32::from(u), 2)).collect();
+        assert_eq!(file.validate_contract(), Ok(()));
+    }
+
+    /// Fog and clouds are put together by two programs on tiles side by side. Whatever table entry
+    /// both write has to hold the same kind of thing in both, light in three channels or one
+    /// number in four, or their tiles' edges show as blocks (#91). What each output holds is read
+    /// from the sources, where it goes from their `.tuavs`.
+    #[test]
+    fn both_fog_reconstructions_agree_on_what_each_target_holds() {
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum Holds {
+            Light,
+            Number,
+        }
+        let targets = |source: &str, tuavs: &str| {
+            let registers: std::collections::HashMap<u8, u32> =
+                super::tuavs_of(tuavs).unwrap().1.into_iter().map(|(u, slot, entry, _)| (u, u32::from(slot) << 16 | entry)).collect();
+            let mut out = std::collections::BTreeMap::new();
+            for line in source.lines().map(str::trim) {
+                let Some((register, rest)) = line.strip_prefix('u').and_then(|l| l.split_once("[uint2(")) else { continue };
+                let Some(value) = rest.split_once("] = float4(").and_then(|(_, v)| v.strip_suffix(");")) else { continue };
+                let value: Vec<_> = value.split(", ").collect();
+                assert_eq!(value.len(), 4, "{line}");
+                let register: u8 = register.parse().unwrap();
+                let constant = value.iter().all(|v| !v.starts_with('v'));
+                let holds = if value.iter().all(|v| *v == value[0]) { Holds::Number } else { Holds::Light };
+                let before = out.insert(registers[&register], (!constant).then_some(holds));
+                assert!(before.is_none(), "u{register} and another go to one place");
+            }
+            out
+        };
+        macro_rules! fog {
+            ($hash:literal, $tuavs:expr) => {
+                targets(include_str!(concat!("../../../shaders/replace/", $hash, ".compute.hlsl")), $tuavs)
+            };
+        }
+        let whole_map = include_str!("../../../shaders/replace/d9978c76c746d809.compute.tuavs");
+        let whole = fog!("d9978c76c746d809", whole_map);
+        let plain = fog!("982f3cccd5c04294", include_str!("../../../shaders/replace/982f3cccd5c04294.compute.tuavs"));
+        assert_eq!((whole.len(), plain.len()), (9, 7));
+        let differ = |whole: &std::collections::BTreeMap<u32, Option<Holds>>| {
+            plain.iter().filter(|(at, held)| held.is_some_and(|held| whole.get(at).is_some_and(|w| w.is_some_and(|w| w != held)))).count()
+        };
+        assert_eq!(differ(&whole), 0, "{whole:?}\n{plain:?}");
+        // What was shipped up to v0.7.1 does not pass.
+        let before = "0 1 17 tex2d\n1 1 21 tex2d\n2 1 22 tex2d\n3 1 20 tex2d\n4 1 18 tex2d\n5 1 19 tex2d\n6 1 24 tex2d\n7 1 23 tex2d\n8 1 25 tex2d\n";
+        assert_eq!(differ(&fog!("d9978c76c746d809", before)), 4);
+    }
+
     // Over 64 root DWORDs the pipeline would fall back to a slow layout.
     #[test]
     fn coloured_shadow_fits_the_root_signature() {
@@ -3035,10 +3187,13 @@ mod tests {
             portable.identity(false) != without_face,
             portable.active(super::FACE_RIG, false).is_some()
         );
-        let mut alpha = folder(1, None);
-        alpha.files.insert(super::SHADOW_ALPHA, file(5));
-        assert_eq!(alpha.active(super::SHADOW_ALPHA, false).unwrap().bytes, [5]);
-        assert!(alpha.active(super::SHADOW_ALPHA, true).is_none());
+        for edge in [0xab54_55fc_6abb_804f, 0x922e_1d0e_e1e1_9a85, 0xbe6c_e5d8_49d5_1127].map(|hash| (ReplacementHash(hash), "compute")) {
+            let mut translated = folder(1, None);
+            translated.files.insert(edge, file(5));
+            assert_eq!(translated.active(edge, false).unwrap().bytes, [5]);
+            assert!(translated.active(edge, true).is_none(), "{:016x}", edge.0.0);
+            assert_eq!(translated.identity(true), folder(1, None).identity(true));
+        }
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);

@@ -42,10 +42,10 @@ Earlier fixes for Auto recording workers, title async compute, opt-in guards and
 | `upscaler_mode` | F10 Picture · reset · Pro quality | C/larp-game/src/settings.rs:764, H/settings.rs:420 | N/larp-game/src/settings.rs:789, P/settings/mod.rs:439 | same — six scale choices, native through ultra performance, 0.33–1 by environment. The engine or backend can constrain actual dimensions |
 | `upscaler_sharpening` | F10 Picture · live | C/larp-game/src/settings.rs:781, H/settings.rs:421 | N/larp-game/src/settings.rs:806, P/settings/mod.rs:444 | same — off to 1, default 0.2 |
 | `upscaler_sharpener` | F10 Picture · live | C/larp-game/src/settings.rs:803, H/settings.rs:422 | N/larp-game/src/settings.rs:828, P/settings/mod.rs:445 | same — RCAS default or CAS |
-| `ray_reconstruction` | F10 Picture · live · Pro on | C/larp-game/src/settings.rs:813, H/settings.rs:423 | N/larp-game/src/settings.rs:838, P/settings/mod.rs:443 | same — off by default. DLSS only, subject to the small-card guard with generated frames |
+| `ray_reconstruction` | F10 Picture · live · Pro on | C/larp-game/src/settings.rs:813, H/settings.rs:423 | N/larp-game/src/settings.rs:838, P/settings/mod.rs:443 | same — off by default. DLSS only, subject to the small-card guard with generated frames; `force on` is not |
 | `beer_rr` | F10 Picture · start · Pro on | C/larp-game/src/settings.rs:823, H/settings.rs:425 | N/larp-game/src/settings.rs:848, P/settings/mod.rs:448 | same — off by default. Launch hook for raw reflections. Requires DLSS RR and holds reflections at Ultra when armed |
 | `neural_rendering` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:833, H/settings.rs:426 | N/larp-game/src/settings.rs:858, P/settings/mod.rs:418 | same — default off, runtime request depends on package and hardware |
-| `neural_rendering_scale` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:843, H/settings.rs:427 | N/larp-game/src/settings.rs:868, P/settings/mod.rs:419 | same — 100% default, 75%, 50% or 25% |
+| `neural_rendering_scale` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:843, H/settings.rs:427 | N/larp-game/src/settings.rs:868, P/settings/mod.rs:419 | same — 25% to 100% in 5% steps, 70% default |
 | `frame_generation` | F10 Picture · live · Pro off if unset | C/larp-game/src/settings.rs:853, H/settings.rs:412, H/settings.rs:184 | N/larp-game/src/settings.rs:878, P/settings/mod.rs:420, P/render/generate.rs:223,232, P/render/xefg.rs:392 | differs — off or 2–4×, FSR 2×. Both can adjust an existing XeSS multiplier. Native can also create or remove the proxy during play |
 | `frame_generator` | F10 Picture · live · Pro dlss if unset | C/larp-game/src/settings.rs:863, H/settings.rs:428, H/settings.rs:184 | N/larp-game/src/settings.rs:888, P/settings/mod.rs:421, P/render/screen.rs:272,691 | differs — DLSS then FSR by default. Native drains pending work and waits for both queues before a live XeSS ownership change. Classic defers it |
 | `reflex` | F10 Picture · live · Pro on if unset | C/larp-game/src/settings.rs:873, H/settings.rs:403, G/reflex.rs:437 | N/larp-game/src/settings.rs:898, P/settings/mod.rs:430, P/render/reflex.rs:190,201 | same — off, on (default), boost. While DLSS generates frames, Off acts as On without a save. Intel latency takes priority unless overridden |
@@ -120,7 +120,7 @@ Earlier fixes for Auto recording workers, title async compute, opt-in guards and
 | `ped_max_texture_quality` | F10 Untested · live · Pro ultra | C/larp-game/src/settings.rs:1199, H/settings.rs:1486 | N/larp-game/src/settings.rs:1224, P/settings/mod.rs:759 | same — title default, low/medium/high/ultra |
 | `ped_prop_max_texture_quality` | F10 Untested · live · Pro ultra | C/larp-game/src/settings.rs:1200, H/settings.rs:1486 | N/larp-game/src/settings.rs:1225, P/settings/mod.rs:759 | same — title default, low/medium/high/ultra |
 | `pom_quality` | F10 Untested · live · Pro high | C/larp-game/src/settings.rs:1201, H/settings.rs:1486 | N/larp-game/src/settings.rs:1226, P/settings/mod.rs:759 | same — title default, low/medium/high/ultra |
-| `rt_directional_shadows` | F10 Untested · live · Pro low | C/larp-game/src/settings.rs:1202, H/settings.rs:1486 | N/larp-game/src/settings.rs:1227, P/settings/mod.rs:759 | same — guarded at runtime, see the corresponding override below |
+| `rt_directional_shadows` | F10 Untested · live · Pro high | C/larp-game/src/settings.rs:1202, H/settings.rs:1486 | N/larp-game/src/settings.rs:1227, P/settings/mod.rs:759 | same — guarded at runtime, see the corresponding override below |
 | `rt_local_shadows` | F10 Untested · start · Pro reset | C/larp-game/src/settings.rs:1207, H/settings.rs:1486 | N/larp-game/src/settings.rs:1232, P/settings/mod.rs:49,75,615,759 | same — next start even after a rollback or unrelated apply, retail ceiling retained |
 | `rt_lod_light_shadows` | F10 Untested · live · Pro on | C/larp-game/src/settings.rs:1208, H/settings.rs:1486 | N/larp-game/src/settings.rs:1233, P/settings/mod.rs:759 | same — title default, off/on |
 | `rt_dynamic_shadows` | F10 Untested · live · Pro on | C/larp-game/src/settings.rs:1209, H/settings.rs:1486 | N/larp-game/src/settings.rs:1234, P/settings/mod.rs:759 | same — title default, off/on |
@@ -228,7 +228,7 @@ The six presentation rows below are **not** classic settings.ini keys. H/setting
 
 ## F9, F11 and pause
 
-F9 is read-only apart from cycling Off → Simple → Full → Off. Native imports the classic sampler, layout, alert rules and theme by path (N/tequila-overlay/src/overlay.rs:6–21). A shared layout does not guarantee the same counters. P/render/facts.rs feeds N/tequila-overlay/src/lib.rs. Some additional figures only appear in the legacy grid.
+F9 is read-only apart from cycling Off → Mini strip → Simple → Full → Off. Native imports the classic sampler, layout, alert rules and theme by path (N/tequila-overlay/src/overlay.rs:6–21). A shared layout does not guarantee the same counters. P/render/facts.rs feeds N/tequila-overlay/src/lib.rs. Some additional figures only appear in the legacy grid.
 
 | Name | Where | Classic | Native | State |
 |---|---|---|---|---|
@@ -260,8 +260,8 @@ F9 is read-only apart from cycling Off → Simple → Full → Off. Native impor
 | `Limiter and alerts` | F9 / F10 | G/overlay/tequila_perf.rs:1377 | P/panels/tequila/mod.rs:33 | same — auto, always or off. Diagnosis limited to supplied measurements |
 | `Dismiss / toggle limiter` | F11 | H/modules/gameinput.rs:559 | P/panels/tequila/mod.rs:49 | same — default panels, optional F1 mode has its own controls |
 | `Settings` | Pause | — | P/achievements/pause.rs:855 | same — original title row retained. No classic Tequila pause injection found |
-| `Achievements` | Pause | — | P/achievements/pause.rs:574 | differs — native addition when tracking and pause entries are enabled. Tracking defaults off |
-| `Tequila menu` | Pause | — | P/achievements/pause.rs:1130 | differs — native addition. LARP_PAUSE_ENTRIES overrides the tracking default, opens after resuming |
+| `Achievements` | Pause | — | P/achievements/pause.rs:574 | differs — native addition, only with tracking on and LARP_PAUSE_ENTRIES=1 (off by default) |
+| `Tequila menu` | Pause | — | P/achievements/pause.rs:1130 | differs — native addition. Only with LARP_PAUSE_ENTRIES=1 (off by default), opens after resuming |
 
 ## Presets and profiles
 
@@ -426,7 +426,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_DLSS_SANITIZE` | CHANGELOG.md:180 | G/dlss/sanitize.rs:161 | P/render/dlss_inputs.rs:178 | same — input cleanup enabled by default |
 | `LARP_DRAWN_LEDGER` | docs/notes/whiskey-switches.tsv:111 | docs/notes/whiskey-switches.tsv:111 | — | does not apply natively — no active classic reader found |
 | `LARP_DRAW_SCALE` | C/larp-game/src/settings.rs:989 | C/larp-game/src/settings.rs:989, H/settings.rs:297 | N/larp-game/src/settings.rs:1014, P/settings/mod.rs:120 | same — 0.2–1.5 or percent |
-| `LARP_DRIVER_THREADS` | docs/notes/native-larpsandwich.md:10 | docs/notes/native-larpsandwich.md:10 | P/render/driver.rs:266 | differs — native-only driver thread policy, 0 disables |
+| `LARP_DRIVER_THREADS` | docs/notes/native-larpsandwich.md:10 | docs/notes/native-larpsandwich.md:10 | P/render/driver.rs:394 | differs — Native holds them on the E-cores of an Intel hybrid and leaves scheduling to Windows elsewhere; 0 never pins, 1 opts into the last two processors |
 | `LARP_DSTORAGE_CACHE_GB` | L/process.rs:637 | H/modules/dstorage/store.rs:438 | P/start.rs:135 | same — 256 GiB unset, zero disables, least recently used first |
 | `LARP_DSTORAGE_LOW_IO_PRIO` | CHANGELOG.md:107 | H/modules/dstorage.rs:350 | P/system/quiet.rs:15 | same — off unset, not for what is waited for or textures, not under Wine |
 | `LARP_DSTORAGE_POOL` | docs/notes/whiskey-switches.tsv:112 | docs/notes/whiskey-switches.tsv:112 | — | does not apply natively — no active classic reader found |
@@ -481,7 +481,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_HALF_INDEX` | docs/notes/whiskey-switches.tsv:35 | C/larp-shader/src/emit/bitcode/opt.rs:9566 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:9566 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_HAPTICS_GAIN_DB` | L/process.rs:606 | H/modules/gameinput/haptics.rs:320 | I/haptics.rs:322 | same — −24…+24 dB, applied at startup |
 | `LARP_HAPTICS_LOG` | L/process.rs:612 | H/modules/gameinput/haptics.rs:976 | I/haptics.rs:985 | same — off, applied at startup |
-| `LARP_HDR` | C/larp-game/src/settings.rs:674 | C/larp-game/src/settings.rs:674, H/settings.rs:297 | N/larp-game/src/settings.rs:699, P/settings/mod.rs:120 | same — startup override for hdr |
+| `LARP_HDR` | C/larp-game/src/settings.rs:674 | C/larp-game/src/settings.rs:674, H/settings.rs:297 | N/larp-game/src/settings.rs:699, P/settings/mod.rs:120 | differs — startup override for hdr, also takes hdr10 and renodx |
 | `LARP_HDR_ALIAS_GUARD` | docs/notes/whiskey-switches.tsv:114 | docs/notes/whiskey-switches.tsv:114 | — | does not apply natively — no active classic reader found |
 | `LARP_HDR_PAPER_WHITE` | docs/notes/native-patch-parity.md:294 | C/larp-game/src/settings.rs:731, H/settings.rs:297 | N/larp-game/src/settings.rs:756, P/settings/mod.rs:120 | same — finite, clamped 80–500 |
 | `LARP_HEAP_AHEAD` | CHANGELOG.md:177 | G/heapahead.rs:76 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
@@ -621,9 +621,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_RT_BATCH_COPIES` | docs/RECOMMENDED_CONFIG.md:17 | G/rt.rs:320 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
 | `LARP_RT_FAST_TRACE` | L/process.rs:366 | G/rt.rs:6729 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
 | `LARP_RT_GI_ULTRA` | docs/notes/native-patch-parity.md:151 | H/settings.rs:1300 | P/settings/held.rs:28, P/settings/held.rs:58 | same — guard override, literal 1 only |
-| `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL` | docs/notes/native-patch-parity.md:148 | H/settings.rs:1299 | P/settings/held.rs:41, P/settings/held.rs:58 | same — guard override, literal 1 only |
 | `LARP_RT_PARALLEL` | docs/RECOMMENDED_CONFIG.md:19 | G/rt.rs:9090 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
-| `LARP_RT_SUN_ABOVE_LOW` | docs/notes/native-patch-parity.md:147 | H/settings.rs:1283 | P/settings/held.rs:27, P/settings/held.rs:58 | same — guard override, literal 1 only |
 | `LARP_SCHED_LOADS` | docs/notes/whiskey-switches.tsv:73 | C/larp-shader/src/emit/bitcode/opt.rs:2647 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:2647 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_SHADER_OPT` | L/process.rs:2082 | C/larp-shader/src/emit/mod.rs:619 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/mod.rs:619 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_SHADER_PROFILES` | docs/notes/whiskey-switches.tsv:74 | C/larp-shader/src/emit/by_hash.rs:579 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/by_hash.rs:579 | same — shared emitter at pack creation, no runtime toggle |
@@ -824,7 +822,6 @@ Classic does not install this menu. F1 is just a key name in C/larp-game/src/pro
 | `F1 / pause_idle` | F10 Native · F1 Display | — | P/panels/f1/look.rs:322, N/larp-game/src/settings.rs:1659 | differs — additional native setting, live · LARP_PAUSE_IDLE_SECS |
 | `F1 / record_side` | F10 Native · F1 Display | — | P/panels/f1/look.rs:322, N/larp-game/src/settings.rs:1668 | differs — additional native setting, next start · LARP_RECORD_SIDE |
 | `F1 / achievements` | F1 Display | — | P/panels/f1/look.rs:323, P/panels/f1/base/begin.rs:12 | differs — next start via environment unless externally fixed |
-| `F1 / pause_entries` | F1 Display | — | P/panels/f1/look.rs:323, P/panels/f1/base/begin.rs:13 | differs — next start via environment unless externally fixed |
 | `F1 / screenshot_folder` | F10 Native · F1 Display | — | P/panels/f1/look.rs:324, N/larp-game/src/settings.rs:1677 | differs — additional native setting, live |
 | `F1 / dsp_gain` | F10 Native · F1 Display | — | P/panels/f1/look.rs:325, N/larp-game/src/settings.rs:1686 | differs — additional native setting, live · LARP_DSP_GAIN |
 | `F1 / panel_shown` | F1 Stats | — | P/panels/f1/look.rs:334, P/panels/f1/base/ready.rs:66 | differs — menu, input or preset action |

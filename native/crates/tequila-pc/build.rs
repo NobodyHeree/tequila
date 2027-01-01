@@ -211,8 +211,10 @@ impl<'a> Parser<'a> {
 }
 
 /// `forward/nvngx.rs` as a library in `OUT_DIR`, which `render/neural_direct.rs` has in it. (As in Darner's build.)
-fn forwarder() {
-    println!("cargo:rerun-if-changed=forward/nvngx.rs");
+fn forwarder(name: &str) {
+    let source = format!("forward/{name}.rs");
+    let module = format!("tequila_{name}");
+    println!("cargo:rerun-if-changed={source}");
     let var = |name: &str| std::env::var_os(name).expect("cargo sets it");
     // (A cross build names its linker to cargo, which hands it on.)
     let linker = std::env::var_os("RUSTC_LINKER").map(|path| {
@@ -221,27 +223,36 @@ fn forwarder() {
         ["-C".into(), arg]
     });
     let status = std::process::Command::new(var("RUSTC"))
-        .args(["--crate-type", "cdylib", "--crate-name", "tequila_nvngx", "--edition", "2021"])
+        .args(["--crate-type", "cdylib", "--crate-name", &module, "--edition", "2021"])
         .args(["-C", "opt-level=2", "-C", "panic=abort", "-C", "strip=symbols", "-C", "target-feature=+crt-static"])
         // (A debug record would name this machine's folders in the program.)
         .args(["-C", "link-arg=/DEBUG:NONE"])
         .arg("--target")
         .arg(var("TARGET"))
         .arg("-o")
-        .arg(Path::new(&var("OUT_DIR")).join("tequila_nvngx.dll"))
-        .arg("forward/nvngx.rs")
+        .arg(Path::new(&var("OUT_DIR")).join(format!("{module}.dll")))
+        .arg(&source)
         .args(linker.into_iter().flatten())
         .status()
         .expect("rustc runs");
-    assert!(status.success(), "forward/nvngx.rs did not compile");
+    assert!(status.success(), "{source} did not compile");
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The verified retail hook module is optional. A renderer-only build must
+    // still expose the settings and report why no title can consume a pass.
+    println!("cargo:rustc-check-cfg=cfg(retail_pt_hooks)");
+    println!("cargo:rerun-if-changed=src/engine/mod.rs");
+    if Path::new("src/engine/pt/mod.rs").is_file() {
+        println!("cargo:rustc-cfg=retail_pt_hooks");
+    }
     build_pictures::write();
-    forwarder();
+    forwarder("nvngx");
+    forwarder("fmp");
     // (What stands between AMD's compiler and the program: `src/render/guard.rs`.)
     println!("cargo:rerun-if-changed=guard");
+    cc::Build::new().cpp(true).file("guard/antilag.cpp").compile("tequila_antilag");
     cc::Build::new().file("guard/seh_guard.c").compile("tequila_guard");
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());

@@ -50,6 +50,15 @@
 //! tick is held until the later of the two, for the card and for the render
 //! thread: whichever is behind would only have it wait.
 //!
+//! Where a limit of the frame rate holds the pictures the card says nothing
+//! either: it is done early, and the title's threads wait for the limit's clock
+//! with a frame that was begun as soon as the card seemed to need it, each a
+//! little older than the last until the whole line stands there. That wait is
+//! known for every frame ([`Hold::flipped`]), so a tick begins that much later
+//! ([`Hold::clocked`]; `LARP_TICK_HOLD_CAP=0`: not). In 3x and 4x, but with
+//! XeMFG, it does so over some frames ([`gradual`]): all of the wait at once makes
+//! pictures late behind a cut, a map that closes or another limit.
+//!
 //! With V-Sync on the ticks are the hold's only while the screen takes pictures
 //! faster than they come ([`roomy`]): 42 frames a second on a screen of 150 Hz
 //! wait for no refresh. With frames generated they are lent to the driver for a
@@ -97,6 +106,12 @@ const STUCK: u32 = 300;
 /// How long it gives up for the first time, in milliseconds. Twice as long
 /// each time after.
 const REST_MS: u64 = 30_000;
+/// The shortest frame of the title's whose half is taken for a lock ([`Hold::halved`]), in microseconds: at its own 30 a second. (At 60, half is what
+/// a card that is the limit does as well.) A shorter one is taken for [`THIRTIETH`]: with a limit above 30 the lock is at 15 a second too.
+const SLOW: i64 = 30_000;
+const THIRTIETH: i64 = 33_333;
+/// Held ticks at half that rate, less twice the others, after which DLSS's pictures are the driver's to pace: some ten seconds of them.
+const HALVES: u32 = 120;
 
 /// How much sooner and how much later than a frame's time after the one before
 /// it a tick may begin, in microseconds.
@@ -108,6 +123,18 @@ const FAR: i64 = 6;
 /// A tick that is ready this much after its time sets a new beat, in
 /// microseconds; before that the next ones keep to the old one.
 const OFF_BEAT: i64 = 6_000;
+
+/// The pictures whose waits for the limit's clock count, and how long the
+/// shortest of them is to be, in microseconds: what the title's threads differ
+/// by from frame to frame must not make a picture late.
+const CLOCKED: usize = 8;
+/// So many of them where the ticks begin later over some frames.
+const CLOCKED_GRADUAL: usize = 5;
+const SPARE: i64 = 2_000;
+/// A tick is asked to make up for this part of what they wait beyond that, of
+/// which [`Hold::evenly`] lets it do some: it is seen in the waits only some
+/// pictures later.
+const CLOCK_PART: i64 = 2;
 
 /// The share of a synced screen's refreshes the pictures may take, in
 /// hundredths, for the ticks to become the hold's, and to stay so. The driver
@@ -152,6 +179,49 @@ struct Way {
     done: i64,
     /// The need its tick was planned by.
     counted: Option<i64>,
+    /// How long the driver held the tick.
+    slept: i64,
+}
+
+impl Way {
+    /// A frame the card was done with much later after the one `ahead` than is `usual`: where the time was, from its tick on. (A long frame's own line
+    /// ends at "unexplained": it does not know the card's part from the engine's.)
+    fn hitch(&self, ahead: &Way, usual: i64, dry: i64) -> Option<String> {
+        let took = self.done - ahead.done;
+        if usual <= 0 || took <= usual * 3 / 2 || took < usual + 15_000 {
+            return None;
+        }
+        let ms = |us: i64| us.max(0) as f64 / 1000.0;
+        let since = |from: i64, to: i64| if from == 0 || to == 0 { 0.0 } else { ms(to - from) };
+        Some(format!(
+            "hitch: the card was done with frame {} {:.1} ms after the one before, usual {:.1}: it worked {:.1} and stood without work {:.1}; the tick began \
+             {:.1} after the one before (the driver held it {:.1}), took {:.1}, waited {:.1} for the render thread, and {:.1} later the card was done",
+            self.frame,
+            ms(took),
+            ms(usual),
+            ms(took - dry),
+            ms(dry),
+            ms(self.began - ahead.began),
+            ms(self.slept),
+            since(self.began, self.built),
+            since(self.built, self.taken),
+            since(self.taken, self.done),
+        ))
+    }
+}
+
+/// At most so many lines of [`Way::hitch`]: one in half a second.
+#[derive(Default)]
+struct Hitches(Option<i64>);
+
+impl Hitches {
+    fn next(&mut self, at: i64) -> bool {
+        let tells = self.0.is_none_or(|last| at - last >= 500_000);
+        if tells {
+            self.0 = Some(at);
+        }
+        tells
+    }
 }
 
 /// A submission the card is done with.
@@ -178,6 +248,11 @@ struct Hold {
     /// the last frame was: the render thread stood waiting for it.
     rooms: VecDeque<i64>,
     missed: bool,
+    /// How long the last pictures waited for the limit's clock.
+    waits: VecDeque<i64>,
+    /// Whether a tick goes by that, and whether XeMFG makes the pictures ([`gradual`]).
+    by_clock: bool,
+    xemfg: bool,
     /// How long the last presents took, by their frames.
     presents: VecDeque<(u64, i64)>,
     /// From one frame's end on the card to the next, and the last end.
@@ -192,8 +267,9 @@ struct Hold {
     counted: Option<i64>,
     /// When the card was done with the last submission told, 0 at first.
     free: i64,
-    /// [`STUCK`]'s count.
+    /// [`STUCK`]'s count, and [`HALVES`]'.
     stuck: u32,
+    half: u32,
     /// [`Hold::roomy`]'s last answer, and the frames in a row that said
     /// otherwise.
     room: bool,
@@ -210,6 +286,8 @@ struct Hold {
     pauses: u32,
     kept: u32,
     each: u32,
+    /// Engine frame interval before V-Sync alignment, in microseconds.
+    interval: u32,
     margin: i64,
     /// `LARP_TICK_HOLD_TURN`: how long before the render thread takes it a
     /// frame is to be ready, in microseconds; `None`: [`Hold::turn`] is not
@@ -235,6 +313,7 @@ struct Hold {
     /// frame times say.
     strays: Vec<(i64, i64)>,
     lend: Lend,
+    hitches: Hitches,
 }
 
 /// Since the log's last line.
@@ -330,14 +409,32 @@ fn keep<T>(q: &mut VecDeque<T>, value: T, most: usize) {
     }
 }
 
+/// The queues are bounded by `keep`. Only populated entries count, including when some needs are unknown.
+fn sorted<const N: usize>(values: impl Iterator<Item = i64>, read: impl FnOnce(&[i64]) -> Option<i64>) -> Option<i64> {
+    static STACK: OnceLock<bool> = OnceLock::new();
+    let (mut stack, mut heap);
+    let samples = if *STACK.get_or_init(|| by_default("LARP_PC_TICKHOLD_OPT")) {
+        stack = [0; N];
+        let mut used = 0;
+        for value in values {
+            stack[used] = value;
+            used += 1;
+        }
+        &mut stack[..used]
+    } else {
+        heap = values.collect::<Vec<_>>();
+        &mut heap[..]
+    };
+    samples.sort_unstable();
+    read(samples)
+}
+
 /// The middle one of the last [`PERIODS`].
 fn middle(of: &VecDeque<i64>) -> Option<i64> {
     if of.len() < PERIODS {
         return None;
     }
-    let mut p: Vec<i64> = of.iter().copied().collect();
-    p.sort_unstable();
-    Some(p[p.len() / 2])
+    sorted::<PERIODS>(of.iter().copied(), |p| Some(p[p.len() / 2]))
 }
 
 impl Hold {
@@ -352,6 +449,7 @@ impl Hold {
             ready: Some(READY_US),
             keep: true,
             by_frame: true,
+            by_clock: true,
             steady: Some(STEP),
             pauses: PAUSES[0],
             ..Self::default()
@@ -360,7 +458,7 @@ impl Hold {
 
     /// The title stood still or the mode changed: nothing before counts.
     fn forget(&mut self) {
-        let Self { margin, ready, keep, by_frame, steady, counts, free, room, turned, .. } = *self;
+        let Self { margin, ready, keep, by_frame, by_clock, steady, counts, free, room, turned, .. } = *self;
         let Self { useful, looks, long, pause, pauses, kept, each, lend, .. } = *self;
         let strays = std::mem::take(&mut self.strays);
         *self = Self {
@@ -368,6 +466,7 @@ impl Hold {
             ready,
             keep,
             by_frame,
+            by_clock,
             steady,
             counts,
             free,
@@ -381,6 +480,7 @@ impl Hold {
             lend,
             kept,
             each,
+            interval: self.interval,
             strays,
             ..Self::default()
         };
@@ -423,10 +523,10 @@ impl Hold {
         if self.periods.len() < PERIODS {
             return None;
         }
-        let mut p: Vec<i64> = self.periods.iter().copied().collect();
-        p.sort_unstable();
-        let p = &p[2..PERIODS - 2];
-        Some(p.iter().sum::<i64>() / p.len() as i64)
+        sorted::<PERIODS>(self.periods.iter().copied(), |p| {
+            let p = &p[2..PERIODS - 2];
+            Some(p.iter().sum::<i64>() / p.len() as i64)
+        })
     }
 
     /// `at` for the tick of `frame`, or as near to it as a frame's time after
@@ -468,10 +568,10 @@ impl Hold {
 
     /// The largest of the last needs but a long frame's.
     fn need(&self) -> Option<i64> {
-        let mut needs: Vec<i64> = self.needs.iter().flatten().copied().collect();
-        needs.sort_unstable();
-        let usual = *needs.get(needs.len().saturating_sub(1 + STRAYS))?;
-        needs.into_iter().rev().find(|&n| n <= usual + STRAY)
+        sorted::<WINDOW>(self.needs.iter().flatten().copied(), |needs| {
+            let usual = *needs.get(needs.len().saturating_sub(1 + STRAYS))?;
+            needs.iter().rev().copied().find(|&n| n <= usual + STRAY)
+        })
     }
 
     /// When the tick of `frame` is to begin; `None` if at once.
@@ -480,9 +580,34 @@ impl Hold {
         self.aim.filter(|&at| at > now).map(|at| at.min(now + self.most()))
     }
 
-    /// The later of [`Hold::latest`] and [`Hold::turn`].
+    /// The latest of [`Hold::latest`], [`Hold::turn`] and [`Hold::clocked`].
     fn target(&mut self, frame: u64) -> Option<i64> {
-        self.latest(frame).max(self.turn(frame))
+        self.latest(frame).max(self.turn(frame)).max(self.clocked(frame))
+    }
+
+    /// When the tick of `frame` should begin for its picture to wait no longer
+    /// than [`SPARE`] for the limit's clock; `None` where the limit does not
+    /// hold the pictures. Where it is to be [`gradual`] also until the ticks
+    /// have a beat to keep ([`Hold::evenly`]), and then a part of it at a time.
+    fn clocked(&self, frame: u64) -> Option<i64> {
+        let (before, was) = self.beat.filter(|_| self.by_clock && self.interval != 0)?;
+        let gradual = self.steady.is_some() && gradual(self.each, self.xemfg);
+        let last = if gradual { CLOCKED_GRADUAL } else { CLOCKED };
+        let waits = || self.waits.iter().rev().take(last);
+        let held = waits().filter(|&&w| w > 0).count();
+        if before + 1 != frame || self.waits.len() < last || held <= last / 2 {
+            return None;
+        }
+        let over = waits().min()? - SPARE;
+        if gradual {
+            self.pace()?;
+        }
+        Some(was + i64::from(self.interval) + if gradual { over / CLOCK_PART } else { over })
+    }
+
+    /// The title's threads wait `wait` for the limit's clock with a picture.
+    fn flipped(&mut self, wait: i64) {
+        keep(&mut self.waits, wait, CLOCKED);
     }
 
     /// When the tick of `frame` should begin for the render thread to find its
@@ -495,10 +620,10 @@ impl Hold {
             return None;
         }
         // The smallest but a long tick's, as in [`Hold::need`].
-        let mut rooms: Vec<i64> = self.rooms.iter().copied().collect();
-        rooms.sort_unstable();
-        let usual = rooms[STRAYS];
-        let least = rooms.into_iter().find(|&r| r + STRAY >= usual)?;
+        let least = sorted::<WINDOW>(self.rooms.iter().copied(), |rooms| {
+            let usual = rooms[STRAYS];
+            rooms.iter().copied().find(|&r| r + STRAY >= usual)
+        })?;
         Some(took + least - ready)
     }
 
@@ -575,6 +700,17 @@ impl Hold {
         }
     }
 
+    /// A film can change both the engine's rate and how many pictures are generated.
+    /// The old render-thread room and card work must not postpone the first tick at the new rate.
+    fn cadence(&mut self, each: u32, interval: u32) {
+        // The engine and the cap can round the same interval to adjacent microseconds.
+        if self.each != each || self.interval != 0 && interval != 0 && self.interval.abs_diff(interval) > 1 {
+            self.forget();
+        }
+        self.interval = interval;
+        self.generated(each);
+    }
+
     /// How long the tick of `frame` could have been held had it been ready
     /// `at`: nothing is planned by it.
     fn would(&mut self, frame: u64, at: i64) -> i64 {
@@ -591,6 +727,19 @@ impl Hold {
             self.stuck = 0;
         }
         stuck
+    }
+
+    /// A tick was held `held` microseconds: whether held ticks have left the title at half its rate (of 30 at most) or less for long. What the card is
+    /// waited for is taken for its work, also where it only stands behind the pacing of generated pictures: a hold that goes by that keeps itself up.
+    fn halved(&mut self, held: i64) -> bool {
+        let interval = if (1..SLOW).contains(&i64::from(self.interval)) { THIRTIETH } else { i64::from(self.interval) };
+        let locked = interval != 0 && self.pace().is_some_and(|pace| pace * 10 >= interval * 19 && held * 3 >= pace);
+        self.half = if locked { self.half + 1 } else { self.half.saturating_sub(2) };
+        let halved = self.half >= HALVES;
+        if halved {
+            self.half = 0;
+        }
+        halved
     }
 
     /// The tick of `frame` begins, `held` microseconds after it could have.
@@ -680,6 +829,9 @@ impl Hold {
                 self.strays.push((took - (way.began - ahead.began), took - self.periods.back().copied().unwrap_or(took)));
             }
             note(&way, least, dry);
+            if frames == 1 && let Some(usual) = middle(&self.periods) && let Some(line) = way.hitch(&ahead, usual, dry) && self.hitches.next(way.done) {
+                tracing::info!("{line}");
+            }
             self.lend.done(dry);
             keep(&mut self.periods, took / frames, PERIODS);
             keep(&mut self.works, (took - dry).max(0) / frames, PERIODS);
@@ -762,7 +914,7 @@ fn hold() -> std::sync::MutexGuard<'static, Hold> {
         let margin = std::env::var("LARP_TICK_HOLD_MARGIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MARGIN_US);
         let on = by_default;
         let mut hold = Hold::new(margin.clamp(0, 20_000));
-        (hold.keep, hold.by_frame) = (on("LARP_TICK_HOLD_KEEP"), on("LARP_TICK_HOLD_BY_FRAME"));
+        (hold.keep, hold.by_frame, hold.by_clock) = (on("LARP_TICK_HOLD_KEEP"), on("LARP_TICK_HOLD_BY_FRAME"), by_clock());
         hold.steady = std::env::var("LARP_TICK_HOLD_STEADY").map_or(Some(STEP), |v| steps(&v));
         hold.ready = match std::env::var("LARP_TICK_HOLD_TURN").ok().and_then(|v| v.trim().parse().ok()) {
             Some(0) => None,
@@ -791,9 +943,61 @@ fn steps(value: &str) -> Option<[i64; 2]> {
 }
 
 /// Until when, on [`us`]'s clock in milliseconds, the hold leaves the pacing
-/// to the driver, and how often it did so.
+/// to the driver.
 static REST_UNTIL: AtomicU64 = AtomicU64::new(0);
-static RESTS: AtomicU32 = AtomicU32::new(0);
+
+/// How often the hold gave up, and where. A loading screen and the front end
+/// draw next to nothing, so their presents pile up in front of the screen, and
+/// what that tells says nothing of the world: such a rest ends as the world
+/// comes, and does not make the next one longer. It lasted half a minute of
+/// play and more before. (COROQ 1.5.1 `bc35c60` and `68c7dc7`, whose automatic
+/// mode kept such verdicts too, rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U,
+/// GPL-3.0-or-later. `LARP_TICK_HOLD_LOADING=0`: as before.)
+struct Rests {
+    times: u32,
+    /// The world is drawn, and the rest that lasts is not of it.
+    world: bool,
+    elsewhere: bool,
+}
+
+static RESTS: Mutex<Rests> = Mutex::new(Rests { times: 0, world: true, elsewhere: false });
+
+impl Rests {
+    /// Another tick, of the world or not: whether what was found out before
+    /// counts no more.
+    fn seen(&mut self, world: bool) -> bool {
+        let comes = world && !self.world;
+        self.world = world;
+        comes && std::mem::take(&mut self.elsewhere)
+    }
+
+    /// The hold gives up: for how long, in milliseconds.
+    fn begins(&mut self) -> u64 {
+        self.elsewhere = !self.world;
+        let rest = rest_ms(self.times);
+        self.times += u32::from(self.world);
+        rest
+    }
+}
+
+/// Whether our own process owns the foreground window. While another app is
+/// in front, DWM/Streamline can pause or throttle presents; counting those
+/// stalls would falsely trigger a 30–60 s driver-pacing backoff after Alt-Tab.
+fn window_focused() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    // SAFETY: plain Win32 query.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+/// Whether the ticks are the world's: neither a loading screen's nor the front
+/// end's, nor while another program's window is in front.
+fn of_the_world() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING"))
+        || super::frames::world_drawn() && !tequila_input::on_loading_screen() && window_focused()
+}
 
 /// How long the hold gives up for the `n`th time (from 0).
 fn rest_ms(n: u32) -> u64 {
@@ -803,12 +1007,17 @@ fn rest_ms(n: u32) -> u64 {
 /// Whether the hold leaves the pacing to the driver for now.
 pub(super) fn given_up() -> bool {
     let until = REST_UNTIL.load(Relaxed);
-    until != 0 && now_ms() < until || FOLLOWS.get().is_some_and(Option::is_none)
+    until != 0 && now_ms() < until || blind()
+}
+
+/// Whether the card is not followed: there is nothing to hold a tick by.
+pub(super) fn blind() -> bool {
+    FOLLOWS.get().is_some_and(Option::is_none)
 }
 
 #[cold]
 fn give_up() {
-    let rest = rest_ms(RESTS.fetch_add(1, Relaxed));
+    let rest = RESTS.lock().unwrap_or_else(PoisonError::into_inner).begins();
     REST_UNTIL.store(now_ms() + rest, Relaxed);
     tracing::info!("tick hold: presents stand however late the ticks begin; the driver paces them for {} s", rest / 1_000);
 }
@@ -858,31 +1067,56 @@ pub(super) fn roomy() -> bool {
 /// the frame is followed all the same). `slept`: how long the driver just held
 /// it, in microseconds.
 pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
-    let before = us(Instant::now());
+    let ready = Instant::now();
+    let before = us(ready);
+    let world = of_the_world();
+    if RESTS.lock().unwrap_or_else(PoisonError::into_inner).seen(world) {
+        hold().stuck = 0;
+        if REST_UNTIL.swap(0, Relaxed) > now_ms() {
+            tracing::info!("tick hold: what presents did on the loading screen says nothing of the world; the ticks are held again");
+        }
+    }
+    let each = super::generate::wanted().unwrap_or(0);
+    let mut state = hold();
+    if transitions() {
+        state.cadence(each, super::vblanks::frame_us());
+    } else {
+        state.generated(each);
+    }
+    let xemfg = super::reflex::xemfg();
+    state.xemfg = xemfg;
+    let focused = window_focused();
     let at = if keep {
-        let mut hold = hold();
-        if hold.stuck() {
+        // (With XeMFG the driver would not do better, but far worse: `reflex::xemfg`.)
+        if focused && state.stuck() && !xemfg {
             give_up();
         }
-        hold.plan(frame, before)
+        state.plan(frame, before)
     } else {
         None
     };
     if let Some(at) = at {
-        super::pace::sleep_to(Instant::now() + Duration::from_micros((at - before) as u64), Duration::from_micros(500));
+        drop(state);
+        // (From when it was ready: what the plan took, or the wait for the hold's lock, is not held on top.)
+        let from = if super::pace::opt2() { ready } else { Instant::now() };
+        super::pace::hold_to(from + Duration::from_micros((at - before) as u64));
+        state = hold();
     }
     let now = us(Instant::now());
     let held = if at.is_some() { now - before } else { 0 };
-    let each = super::generate::wanted().unwrap_or(0);
-    let mut hold = hold();
-    hold.generated(each);
-    let look = if keep { held } else { hold.would(frame, before - slept as i64) };
-    USEFUL.store(hold.useful(look), Relaxed);
-    LENDS.store(hold.lend.tick(look), Relaxed);
-    hold.began(frame, now, held);
+    let look = if keep { held } else { state.would(frame, before - slept as i64) };
+    USEFUL.store(state.useful(look), Relaxed);
+    LENDS.store(state.lend.tick(look), Relaxed);
+    state.began(frame, now, held);
+    if super::reflex::held_like_2x(each) && focused && world && state.halved(held) {
+        super::reflex::halved();
+    }
+    if let Some(way) = state.ways.back_mut().filter(|way| way.frame == frame) {
+        way.slept = slept as i64;
+    }
     let refresh = REFRESH_US.load(Relaxed);
     if refresh != 0 {
-        let room = hold.roomy(i64::from(refresh), i64::from(each) + 1);
+        let room = state.roomy(i64::from(refresh), i64::from(each) + 1);
         ROOMY.store(room, Relaxed);
     }
     held as u64
@@ -907,6 +1141,29 @@ pub(super) fn presented(frame: u64, number: u64) {
     if frame != 0 && number != 0 {
         hold().presented(frame, number);
     }
+}
+
+/// `LARP_PC_TICKHOLD_TRANSITIONS`: the hold learns of the limit ([`Hold::cadence`]), and starts anew where it changes.
+fn transitions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| by_default("LARP_PC_TICKHOLD_TRANSITIONS"))
+}
+
+/// Whether the hold goes by the clock of the frame rate's limit, so that nobody else has to where that is what holds the pictures. It cannot where it does
+/// not learn of the limit.
+pub(super) fn by_clock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| by_default("LARP_TICK_HOLD_CAP") && transitions())
+}
+
+/// Whether the ticks begin later over some frames where the limit holds the pictures, and not at once: with 3x and 4x of DLSS's own.
+const fn gradual(each: u32, xemfg: bool) -> bool {
+    each > 1 && !xemfg
+}
+
+/// A picture waits `wait` for the clock of the frame rate's limit.
+pub(super) fn flipped(wait: Duration) {
+    hold().flipped(wait.as_micros() as i64);
 }
 
 /// The swap chain's present of `frame` returned after `us` microseconds.
@@ -958,8 +1215,13 @@ fn numbered(queue: &ID3D12CommandQueue, at: Instant) -> u64 {
         return 0;
     }
     s.0 = number;
+    let wake = s.1.is_empty();
     s.1.push_back((number, us(at)));
-    f.more.notify_one();
+    drop(s);
+    // The single follower only waits on the condition variable when the queue is empty.
+    if wake {
+        f.more.notify_one();
+    }
     number
 }
 
@@ -968,6 +1230,7 @@ fn follow() {
     // SAFETY: this thread's own. (How late it is, the hold takes for the card's.)
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let Some(f) = FOLLOWS.wait() else { return };
+    let mut through = Vec::new();
     loop {
         let next = {
             let mut s = f.sent.lock().unwrap_or_else(PoisonError::into_inner);
@@ -986,11 +1249,19 @@ fn follow() {
             return;
         }
         let mut s = f.sent.lock().unwrap_or_else(PoisonError::into_inner);
-        let through: Vec<_> = std::iter::from_fn(|| s.1.pop_front_if(|s| s.0 <= done)).collect();
+        through.extend(std::iter::from_fn(|| s.1.pop_front_if(|s| s.0 <= done)));
         drop(s);
         let mut hold = hold();
-        through.into_iter().for_each(|(number, sent)| hold.landed(number, sent, now));
+        through.drain(..).for_each(|(number, sent)| hold.landed(number, sent, now));
     }
+}
+
+/// How long the card works on a frame lately, less what it stands without work (none: nobody follows it).
+pub(super) fn worked() -> Option<Duration> {
+    if super::reflex::now() == 0 {
+        return None;
+    }
+    middle(&hold().works).map(|us| Duration::from_micros(us.max(0) as u64))
 }
 
 /// The log's line of what was counted since the last.
@@ -1042,6 +1313,29 @@ fn spread(mut of: Vec<i64>) -> [f64; 2] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_hitch_says_whether_the_card_worked_or_waited() {
+        let ahead = Way { frame: 7, began: 1_000, done: 80_000, ..Way::default() };
+        let way = Way { frame: 8, began: 61_000, built: 71_000, taken: 73_000, done: 170_000, slept: 20_000, ..Way::default() };
+        let line = way.hitch(&ahead, 45_000, 30_000).unwrap();
+        assert!(line.contains("frame 8 90.0 ms after the one before, usual 45.0: it worked 60.0 and stood without work 30.0"), "{line}");
+        assert!(line.ends_with("began 60.0 after the one before (the driver held it 20.0), took 10.0, waited 2.0 for the render thread, and 97.0 later the card was done"), "{line}");
+        assert_eq!(Way { done: 130_000, ..way }.hitch(&ahead, 45_000, 0), None);
+        let mut hitches = Hitches::default();
+        assert_eq!([1, 400_000, 500_001].map(|at| hitches.next(at)), [true, false, true]);
+    }
+
+    #[test]
+    fn only_known_needs_count_even_when_negative() {
+        let mut hold = Hold::new(0);
+        hold.needs.extend([None; WINDOW]);
+        assert_eq!(hold.need(), None);
+        for n in [-9000, -8000, -7000, 9000, 12000] {
+            keep(&mut hold.needs, Some(n), WINDOW);
+        }
+        assert_eq!(hold.need(), Some(-7000));
+    }
+
     /// What a queue of the card's was given is told in its order, with when it was sent and when the card was done with it.
     #[test]
     fn the_card_is_followed() {
@@ -1074,13 +1368,16 @@ mod tests {
         air: Vec<(u64, i64, i64)>,
         shown: Vec<i64>,
         begun: Vec<i64>,
+        /// The limit's shortest frame (0: none), and when its clock last ticked.
+        limit: i64,
+        clock: i64,
     }
 
     const PIECES: i64 = 10;
 
     impl Title {
         fn new(margin: i64) -> Self {
-            Self { hold: Hold::new(margin), free: [1; 4], number: 0, air: Vec::new(), shown: Vec::new(), begun: Vec::new() }
+            Self { hold: Hold::new(margin), free: [1; 4], number: 0, air: Vec::new(), shown: Vec::new(), begun: Vec::new(), limit: 0, clock: 0 }
         }
 
         /// Everything the relay saw up to `now`.
@@ -1113,13 +1410,28 @@ mod tests {
                 self.free[3] = done;
                 self.air.push((self.number, sent, done));
             }
-            self.hold.presented(frame, self.number);
+            if self.limit == 0 {
+                self.hold.presented(frame, self.number);
+            }
             // The submit thread is in a present until the card is done with
             // the frame before; the render thread ends a frame once the
             // present before it was made.
             let ahead = self.shown.last().copied().unwrap_or(0);
-            let call = (built + render).max(self.free[2]);
-            self.free[1] = call;
+            let mut call = (built + render).max(self.free[2]);
+            // The render thread is a picture ahead of the one that waits for the clock.
+            let handed = call;
+            if self.limit != 0 {
+                let due = self.clock + self.limit;
+                self.hold.flipped((due - call).max(0));
+                call = call.max(due);
+                self.clock = call;
+                // The present is sent once the clock ticks.
+                self.number += 1;
+                self.free[3] = self.free[3].max(call);
+                self.air.push((self.number, call, self.free[3]));
+                self.hold.presented(frame, self.number);
+            }
+            self.free[1] = handed;
             self.free[2] = call.max(ahead);
             self.hold.returned(frame, self.free[2] - call);
             self.shown.push(self.free[3]);
@@ -1165,6 +1477,94 @@ mod tests {
         assert!((free.0 - 26_000).abs() < 50, "{free:?}");
         assert!((held.0 - 26_000).abs() < 50, "{held:?}");
         assert!(held.1 + 12_000 < free.1, "{held:?} {free:?}");
+    }
+
+    /// A limit holds the pictures while the card has time to spare: the frames do
+    /// not line up before its clock, and none is late for it.
+    #[test]
+    fn frames_do_not_line_up_before_a_limit() {
+        for card in [15_000, 20_000, 23_000, 25_000, 26_000] {
+            let run = |by_clock: bool| {
+                let mut t = Title::new(2_000);
+                (t.hold.by_clock, t.hold.each, t.hold.interval, t.limit) = (by_clock, 2, 26_316, 26_316);
+                for i in 0..900 {
+                    t.frame(11_000 + jitter(i, 800), 9_000 + jitter(i * 3, 800), card, true);
+                }
+                (t.period(400), t.age(400))
+            };
+            let (before, now) = (run(false), run(true));
+            assert!((now.0 - 26_316).abs() < 60, "{card}: {before:?} {now:?}");
+            assert!(now.1 < card + 14_000 && now.1 + 20_000 < before.1, "{card}: {before:?} {now:?}");
+        }
+        // The scene gets heavy and light again, and the card's work differs from frame to frame.
+        let mut t = Title::new(2_000);
+        (t.hold.each, t.hold.interval, t.limit) = (2, 26_316, 26_316);
+        for round in 0..4 {
+            for (card, period) in [(22_000, 26_316), (29_000, 29_000)] {
+                for i in 0..300 {
+                    t.frame(11_000 + jitter(i, 1_500), 9_000 + jitter(i * 3, 1_500), card + jitter(i * 7, 1_000), true);
+                }
+                assert!((t.period(150) - period).abs() < 150, "{round} {card}: {}", t.period(150));
+                assert!(t.age(150) < card + 17_000, "{round} {card}: {}", t.age(150));
+            }
+        }
+        // Even work keeps the clock's beat, and a new start (a cut) makes no picture much too late.
+        for card in [20_000, 24_000] {
+            let mut t = Title::new(2_000);
+            (t.hold.each, t.hold.interval, t.limit) = (2, 26_316, 26_316);
+            for i in 0..900 {
+                if i == 600 {
+                    t.hold.forget();
+                    t.hold.interval = 26_316;
+                }
+                t.frame(11_000, 9_000, card, true);
+            }
+            let longest = |of: std::ops::Range<usize>| t.shown[of].windows(2).map(|w| w[1] - w[0]).max().unwrap();
+            assert!(longest(300..600) < 26_316 + 500, "{card}: {}", longest(300..600));
+            assert!(longest(600..900) < 26_316 + 4_000, "{card}: {}", longest(600..900));
+        }
+        // So does another limit, once the frames of the old one are through.
+        for (from, to) in [(26_316, 33_333), (33_333, 26_316)] {
+            let mut t = Title::new(2_000);
+            t.hold.cadence(2, from as u32);
+            t.limit = from;
+            for i in 0..900 {
+                if i == 600 {
+                    t.hold.cadence(2, to as u32);
+                    t.limit = to;
+                }
+                t.frame(11_000, 9_000, 20_000, true);
+            }
+            let longest = t.shown[600..].windows(2).map(|w| w[1] - w[0]).max().unwrap();
+            assert!(longest < from.max(to) + 4_000, "{from} {to}: {longest}");
+            assert!((t.period(100) - to).abs() < 60, "{from} {to}: {}", t.period(100));
+        }
+        // With nothing generated, in 2x and with XeMFG all of the wait is made up for at once, as before.
+        assert_eq!([0, 1, 2, 3].map(|each| gradual(each, false)), [false, false, true, true]);
+        assert_eq!([0, 1, 2, 3].map(|each| gradual(each, true)), [false; 4]);
+        let at = |each: u32, xemfg: bool, waits: usize, paced: bool| {
+            let mut hold = Hold { each, xemfg, by_clock: true, interval: 26_316, beat: Some((1, 100_000)), ..Hold::new(2_000) };
+            (0..waits).for_each(|_| hold.flipped(10_000));
+            hold.periods = std::iter::repeat_n(26_316, if paced { PERIODS } else { 0 }).collect();
+            hold.clocked(2)
+        };
+        for (each, xemfg) in [(0, false), (1, false), (1, true), (2, true), (3, true)] {
+            assert_eq!([(7, true), (8, true), (8, false)].map(|(n, paced)| at(each, xemfg, n, paced)), [None, Some(134_316), Some(134_316)], "{each} {xemfg}");
+        }
+        for each in [2, 3] {
+            assert_eq!([(4, true), (5, true), (8, false)].map(|(n, paced)| at(each, false, n, paced)), [None, Some(130_316), None], "{each}");
+        }
+        // A limit the card does not reach changes nothing.
+        let run = |by_clock: bool| {
+            let mut t = Title::new(3_000);
+            (t.hold.by_clock, t.hold.each, t.hold.interval, t.limit) = (by_clock, 2, 26_316, 26_316);
+            for i in 0..900 {
+                t.frame(11_000 + jitter(i, 800), 9_000 + jitter(i * 3, 800), 29_000, true);
+            }
+            (t.period(400), t.age(400))
+        };
+        let (before, now) = (run(false), run(true));
+        assert!((now.0 - 29_000).abs() < 60 && (now.1 - before.1).abs() < 1_500, "{before:?} {now:?}");
     }
 
     /// The title's threads take longer or shorter from frame to frame, now and
@@ -1339,6 +1739,56 @@ mod tests {
     }
 
     #[test]
+    fn held_ticks_at_half_the_titles_rate_are_told() {
+        let of = |interval: u32, period: i64| {
+            let mut hold = Hold { interval, ..Hold::new(0) };
+            hold.periods.extend([period; PERIODS]);
+            hold
+        };
+        // 2x in the report: 15 frames a second of 30, most ticks held some 45 ms, a few not at all.
+        let mut h = of(33_333, 66_700);
+        let told = (1..=4 * HALVES).find(|i| h.halved(if i % 16 == 0 { 0 } else { 45_000 }));
+        assert!(told.is_some_and(|n| (HALVES..2 * HALVES).contains(&n)), "{told:?}");
+        assert_eq!(h.half, 0);
+        // At the title's rate, above half of it, with nothing held, and half of 60: never.
+        for (interval, period, held) in [(33_333, 33_333, 11_000), (33_333, 50_000, 30_000), (33_333, 66_700, 0), (16_667, 33_333, 20_000)] {
+            let mut h = of(interval, period);
+            assert!((0..20 * HALVES).all(|_| !h.halved(held)), "{interval} {period} {held}");
+        }
+        // With a limit above 30 it is the same lock: 15 frames a second, most ticks held some 45 ms.
+        for interval in [16_667, 25_000, 8_333] {
+            let mut h = of(interval, 65_500);
+            let told = (1..=4 * HALVES).find(|i| h.halved(if i % 16 == 0 { 0 } else { 45_000 }));
+            assert!(told.is_some_and(|n| (HALVES..2 * HALVES).contains(&n)), "{interval} {told:?}");
+        }
+        // A card that is the limit at 17 or 20 a second (as in the reports), and a limit nobody has said: never.
+        for (interval, period, held) in [(16_667, 57_000, 40_000), (16_667, 50_000, 30_000), (0, 66_700, 45_000)] {
+            let mut h = of(interval, period);
+            assert!((0..20 * HALVES).all(|_| !h.halved(held)), "{interval} {period} {held}");
+        }
+        // Nor where only every other tick says so.
+        let mut h = of(33_333, 66_700);
+        assert!((0..20 * HALVES).all(|i| !h.halved(if i % 2 == 0 { 45_000 } else { 0 })));
+    }
+
+    #[test]
+    fn what_a_loading_screen_showed_ends_as_the_world_comes() {
+        let mut rests = Rests { times: 0, world: true, elsewhere: false };
+        // Before the first world, and on a loading screen between two: any number of them, each as short as the first.
+        for _ in 0..3 {
+            assert!(!rests.seen(false));
+            assert_eq!([rests.begins(), rests.begins()], [30_000; 2]);
+            assert!(!rests.seen(false));
+            assert!(rests.seen(true), "the world comes");
+            assert!(!rests.seen(true), "and is there");
+        }
+        // Those of the world itself are as they were, also behind a loading screen that said nothing.
+        assert_eq!([rests.begins(), rests.begins()], [30_000, 60_000]);
+        assert!(!rests.seen(false) && !rests.seen(true));
+        assert_eq!(rests.begins(), 120_000);
+    }
+
+    #[test]
     fn the_need_leaves_out_a_long_frame_but_not_what_the_scene_does() {
         let of = |needs: &[i64]| {
             let mut hold = Hold::new(0);
@@ -1371,6 +1821,26 @@ mod tests {
             }
             let after = t.age(WINDOW);
             assert!(after < calm + 2_000, "{after} after {calm}");
+        }
+    }
+
+    /// One frame the card takes long for is late itself; the hold makes none behind it late as well.
+    #[test]
+    fn one_slow_frame_of_the_card_is_not_paid_for_twice() {
+        // As without a limit, and at 60, 30 and 25 frames a second.
+        for card in [9_000, 16_667, 33_333, 40_000] {
+            let mut t = Title::new(MARGIN_US);
+            for i in 0..300 {
+                t.frame(card / 3 + jitter(i, 300), card / 4, card, true);
+            }
+            let (calm, from) = (t.age(50), t.shown.len());
+            t.frame(card / 3, card / 4, 2 * card, true);
+            for i in 0..100 {
+                t.frame(card / 3 + jitter(i, 300), card / 4, card, true);
+            }
+            let after: Vec<_> = t.shown[from..].windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(after.iter().all(|a| (a - card).abs() < 50), "{card}: {after:?}");
+            assert!(t.age(50) < calm + 1_000, "{card}: {} after {calm}", t.age(50));
         }
     }
 
@@ -1517,6 +1987,30 @@ mod tests {
         assert!(!run(&mut hold, 0, 1));
         hold.generated(1);
         assert!(!run(&mut hold, 7_000, PAUSES[0]));
+    }
+
+    #[test]
+    fn a_change_of_film_rate_or_generation_does_not_sleep_on_the_old_prediction() {
+        for (before, after) in [((1, 16_666), (0, 16_666)), ((0, 33_333), (0, 16_667)), ((0, 16_667), (1, 33_333))] {
+            let mut title = Title::new(MARGIN_US);
+            title.hold.cadence(before.0, before.1);
+            for _ in 0..80 {
+                title.frame(6_000, 6_000, 20_000, true);
+            }
+            let frame = title.begun.len() as u64 + 1;
+            let now = title.free[0];
+            let h = &mut title.hold;
+            h.cadence(before.0, before.1 + 1);
+            assert!(h.plan(frame, now).is_some(), "rounding kept the prediction");
+            h.cadence(after.0, after.1);
+            assert_eq!(h.plan(frame, now), None);
+            assert_eq!(h.would(frame, now), 0);
+            assert_eq!(h.counts.ticks, 80);
+            for _ in 0..80 {
+                title.frame(6_000, 6_000, 20_000, true);
+            }
+            assert!(title.hold.plan(frame + 80, title.free[0]).is_some());
+        }
     }
 
     #[test]

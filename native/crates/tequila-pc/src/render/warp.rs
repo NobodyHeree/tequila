@@ -29,6 +29,7 @@ use super::passes::{self, Pass};
 
 mod foretell;
 mod own;
+mod still;
 
 pub(super) use foretell::ConsumedInput;
 use foretell::{CameraTuning, now_ns, orbit_view, pose};
@@ -328,7 +329,7 @@ pub(super) fn seen(view: Option<View>) -> ConsumedInput {
     let mut pose = pose();
     let consumed = ConsumedInput {
         generation: AGAIN.load(Relaxed),
-        first: crate::engine::first_person::on(),
+        first: crate::engine::first_person::viewing(),
         vehicle: DRIVES.load(Relaxed),
         frame_ns: now_ns(),
         ..pose.consumed
@@ -347,7 +348,7 @@ fn foretold(view: &View, size: [u32; 2], taken: ConsumedInput, reset: bool, abou
     let fresh = reset
         || locked()
         || taken.generation != AGAIN.load(Relaxed)
-        || taken.first != crate::engine::first_person::on()
+        || taken.first != crate::engine::first_person::viewing()
         || taken.vehicle != DRIVES.load(Relaxed);
     let said = {
         let mut pose = pose();
@@ -568,6 +569,7 @@ pub(super) struct Warp {
     made: Option<Arc<Made>>,
     own: Own,
     field: Option<Field>,
+    still: still::Still,
     /// The picture that is shown instead of the engine's.
     shown: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     /// With mirrored edges it failed; it goes on without.
@@ -735,8 +737,13 @@ impl Warp {
         }
         if self.field.as_ref().is_none_or(|f| f.size != half) {
             self.field = Some(Field { texture: passes::texture(device, half, FORMAT)?, size: half });
+            self.still.anew();
         }
         let (Some(pass), Some(field)) = (&mut self.fields, &self.field) else { return Err("no field".into()) };
+        // (The last word: nothing is turned.)
+        if self.still.holds(words[FIELD_WORDS - 1] != 0) {
+            return Ok(field.clone());
+        }
         // SAFETY: an open list of ours; the caller keeps the field until it has run.
         unsafe {
             turn(list, &[&field.texture], Lie::Home, Lie::Written);

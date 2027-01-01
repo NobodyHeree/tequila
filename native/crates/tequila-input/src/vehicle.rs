@@ -67,7 +67,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// The game checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -468,7 +468,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether the game's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
@@ -499,6 +499,23 @@ pub fn is_true_cinematic_camera_active() -> bool {
         let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
         director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant)
     }
+}
+
+unsafe fn scripted_camera_in(base: usize) -> bool {
+    // SAFETY: `.data` globals of build 1.0.2.1 (or test arena).
+    unsafe {
+        let director = |at: usize| ((base + at) as *const u64).read_unaligned();
+        let (dominant, gameplay) = (director(CAM_DOMINANT_DIRECTOR), director(CAM_GAMEPLAY_DIRECTOR));
+        ptr_ok(dominant) && ptr_ok(gameplay)
+            && ![gameplay, director(CAM_CINEMATIC_DIRECTOR), director(CAM_CINEMATIC_ALT_DIRECTOR)].contains(&dominant)
+    }
+}
+
+/// What is shown comes from neither the gameplay camera, which the mouse turns, nor the Cinematic Camera: a script's camera, as in a minigame.
+pub(crate) fn is_scripted_camera_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for build 1.0.2.1.
+    base != 0 && in_play(base) && unsafe { scripted_camera_in(base) }
 }
 
 unsafe fn ecs_slot_with_size(
@@ -914,12 +931,15 @@ mod tests {
         let other_ptr = other.as_ptr() as u64;
         unsafe {
             assert!(!cinematic_camera_active_in(base).0);
+            assert!(!scripted_camera_in(base));
             write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, game_ptr);
             write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, cin_a_ptr);
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, cin_b_ptr);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, game_ptr);
             assert!(!cinematic_camera_active_in(base).0);
+            assert!(!scripted_camera_in(base));
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_a_ptr);
+            assert!(!scripted_camera_in(base));
             assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1470"));
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_b_ptr);
             assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1478"));
@@ -929,6 +949,7 @@ mod tests {
             set_rs(&mut cin_b, 3);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, other_ptr);
             assert_eq!(cinematic_camera_active_in(base), (true, "non_gameplay"));
+            assert!(scripted_camera_in(base));
         }
     }
 

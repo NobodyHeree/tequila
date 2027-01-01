@@ -10,6 +10,7 @@
 //! The window is the engine's own ([`crate::system`] makes it); [`frames`] counts what it shows, and [`pictures`] of it are for whoever asks.
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{BOOL, Interface};
 
 use super::canvas::{self, Canvas};
+use super::dlss_inputs::screen_opt2;
 use super::laid::Wanted;
 use super::overlap;
 use super::slow::{self, On};
@@ -41,13 +43,38 @@ mod over;
 mod through;
 use through::{Record, Through, Turn};
 
-/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
+/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila;
+/// `LARP_SWAPCHAIN_BUFFERS`, VK's name for it, says the same.)
 fn buffers() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let fg_ready = super::generate::asked().0 > 0 || super::unlock::loaded();
-        buffers_for(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref(), fg_ready)
+        buffers_for(buffers_said().as_deref(), fg_ready)
     })
+}
+
+fn buffers_said() -> Option<String> {
+    ["LARP_SWAP_BUFFERS", "LARP_SWAPCHAIN_BUFFERS"].into_iter().find_map(|name| std::env::var(name).ok())
+}
+
+/// Buffers of a window that is Streamline's. While DLSS's pictures are asked for as many as Streamline is to have: two, by which an RTX 50's flip metering
+/// engages. Without them there is nothing to meter, and with two the engine's queue, on which this window presents, may stand until the screen lets go of
+/// the other one: then it is made with a third, as every other window is (VK v0.9.0's triple buffering, GPL-3.0-or-later, which leaves Streamline's at two).
+/// `LARP_PC_SL_TRIPLE=0`: two at all times. Who names a number with `LARP_SL_BUFFERS` always has that.
+fn proxied_buffers(dlss: bool) -> u32 {
+    static RESTING: OnceLock<u32> = OnceLock::new();
+    let making = streamline::buffers();
+    if dlss {
+        return making;
+    }
+    *RESTING.get_or_init(|| {
+        let named = std::env::var("LARP_SL_BUFFERS").is_ok_and(|v| v.trim().parse::<u32>().is_ok());
+        resting_buffers(making, named, buffers_said().as_deref(), super::dlss_inputs::says("LARP_PC_SL_TRIPLE"))
+    })
+}
+
+fn resting_buffers(making: u32, named: bool, said: Option<&str>, triple: bool) -> u32 {
+    if named || !triple { making } else { buffers_for(said, false) }
 }
 
 fn buffers_for(said: Option<&str>, fg_ready: bool) -> u32 {
@@ -62,9 +89,20 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
-const TEXEL_WORDS: usize = 20;
+const TEXEL_WORDS: usize = 23;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
+
+#[cfg(test)]
+thread_local! {
+    // Actual calls on this thread, independent of other tests using the same device.
+    static PRESENT_CREATIONS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    // Fail once before entering the driver so the next draw can retry normally.
+    static FAIL_NEXT_PIPELINE: std::cell::Cell<Option<Draw>> = const { std::cell::Cell::new(None) };
+    static FAIL_NEXT_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_PRESENT_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
 #[repr(C)]
@@ -83,7 +121,15 @@ const BRIGHT: u32 = 12;
 /// Somebody who wants to have what the window shows.
 pub(crate) trait Shots: Send {
     fn wants(&self, frame: u64) -> bool;
+    /// Whether this capture is a Photo Mode photo and must exclude Tequila overlay panes.
+    fn photo(&self, _frame: u64) -> bool {
+        false
+    }
     fn take(&self, frame: u64, shot: Shot);
+    /// Whether that frame is shown without our panels, so that the picture of it has none.
+    fn bare(&self, _frame: u64) -> bool {
+        false
+    }
 }
 
 /// What the window showed.
@@ -100,6 +146,7 @@ pub(crate) struct Shot {
 pub(crate) struct Screen(Arc<Mutex<State>>);
 
 struct State {
+    _antilag: Option<Arc<super::antilag::Driver>>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// The one the window's buffers belong to, if that is not the engine's: a present waits for all that its queue was given before, and with pictures
@@ -118,7 +165,7 @@ struct State {
     window: fn([u32; 2]) -> Option<usize>,
     /// What of ours lies over a picture of a size.
     over: fn([u32; 2]) -> Vec<Arc<Pane>>,
-    sheets: Vec<Sheet>,
+    sheets: Sheets,
     pass: Pass,
     air: Air,
     chain: Option<Chain>,
@@ -159,8 +206,9 @@ impl Screen {
             shots,
             window,
             over,
-            sheets: Vec::new(),
+            sheets: Sheets::default(),
             pass: Pass::new(device)?,
+            _antilag: super::antilag::attach(device),
             air: Air::new(device)?,
             chain: None,
             turn: Arc::default(),
@@ -194,14 +242,15 @@ impl Screen {
         let mut s = lock(&self.0);
         let began = Instant::now();
         slow::spent(On::Window, began - asked);
+        super::dlss::sync_frame_client();
         if s.lost || count == 0 || first.is_null() {
             return;
         }
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, lists);
+        slow::screen(began.elapsed(), matches!(done, Ok(true)), frames::shown);
         s.has_pacer(&self.0);
         s.microseconds += began.elapsed().as_micros() as u64;
-        slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
             super::neural::not_run();
             // (A device that is gone does not come back.)
@@ -298,6 +347,24 @@ enum Hands {
     Streamlines,
 }
 
+/// DXGI or an overlay can still hold the retired HWND chain briefly. Retry with a fresh
+/// factory before giving up on Streamline. If neither path works, let the next frame try again.
+fn make_chain<T>(hands: Hands, mut make: impl FnMut(Hands) -> Result<T, String>, leave: impl FnOnce(&str)) -> Result<T, String> {
+    match make(hands) {
+        Err(_) if matches!(hands, Hands::Intels(_)) => make(Hands::Windows),
+        Err(why) if hands == Hands::Streamlines => {
+            tracing::warn!("Streamline: retrying creation of the window's buffers ({why})");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            make(hands).or_else(|again| {
+                let ordinary = make(Hands::Windows).map_err(|other| format!("Streamline retry failed ({again}), Windows buffers failed ({other})"))?;
+                leave(&format!("the window has no buffers through Streamline after retry ({again})"));
+                Ok(ordinary)
+            })
+        }
+        made => made,
+    }
+}
+
 /// The queue the window's buffers belong to.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Whose {
@@ -345,7 +412,16 @@ impl State {
         self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])
     }
 
-    fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<(), String> {
+    /// Discard an interrupted recording before any new work or change of swap chain.
+    fn recover_present(&mut self) -> Result<(), String> {
+        let abandoned = self.air.discard_recording(&self.device)?;
+        self.sheets.recover(abandoned);
+        Ok(())
+    }
+
+    /// Whether a frame was handed over, including one handed to the generator.
+    fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<bool, String> {
+        self.recover_present()?;
         let frame = frames::so_far() + 1;
         let turn = self.turn.clone();
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
@@ -357,6 +433,8 @@ impl State {
             // SAFETY: the engine's array of as many resources.
             let object = unsafe { get::<usize>(p.resources as usize) };
             let tex = self.textures.get(object).ok_or("nothing was drawn into its picture")?;
+            // (The back buffers and the interface's plane are never given back as idle.)
+            tex.presented.store(true, std::sync::atomic::Ordering::Relaxed);
             let format = shown_as(tex.format).ok_or_else(|| format!("no window shows format {}", tex.format))?;
             Ok((tex, format))
         };
@@ -377,7 +455,7 @@ impl State {
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         let dlss = request.0 > 0 && request.1 == generate::Generator::Dlss;
-        let proxied = !intel && streamline::takes_window(dlss);
+        let proxied = !intel && streamline::takes_window(dlss, request.0 > 0 && request.1 == generate::Generator::Fsr);
         // A cutscene pause (Ok(0)) keeps the same chain. An unavailable generator leaves the ordinary canvas alone.
         let fit = request.0 != 0 && borderless() && (intel || dlss && proxied || generate::wanted_by(request).is_ok());
         let canvas = present_canvas(picture_is, meant, self.inside, fit);
@@ -387,11 +465,13 @@ impl State {
             (_, true) => Hands::Streamlines,
             _ => Hands::Windows,
         };
-        // (What Intel's and Streamline take of a frame is recorded in the engine's queue, whose the buffers are then.)
+        // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
+        // generate::copied, the window list and Present, then the next frame's writes.
         let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
-        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || intel && (c.size, c.format) != (size, shown);
+        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || c.too_many(dlss) || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
-        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && (c.size, c.format) == (size, shown));
+        let resize = |c: &Chain| (c.size, c.format) != (size, shown) || c.targets.len() != c.count as usize;
+        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && !resize(c));
         let mut ended = lists.filter(|l| l.at_the_end());
         if !(as_ever && overlap::ready() && !intel) {
             ended.take().inspect(|l| l.goes_on());
@@ -418,15 +498,12 @@ impl State {
                 self.presents = if wanted == Whose::Engines { None } else { quick(&self.device, wanted) };
                 self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
-                let ordinary = || Chain::new(&self.device, queue, window, size, shown, Hands::Windows);
-                let made = match Chain::new(&self.device, queue, window, size, shown, hands) {
-                    // (It said why; the window has ordinary ones then.)
-                    Err(_) if intel => ordinary(),
-                    // (Right behind the last ones there may be none for a moment, whoever asks: then the next present asks again.)
-                    Err(why) if proxied => ordinary().inspect(|_| streamline::leave(&format!("the window has no buffers of its ({why})"))),
-                    made => made,
-                };
-                self.chain = Some(made?);
+                // Before a proxy takes the window. A failure here is not a reason to abandon Streamline.
+                if let Err(why) = self.pass.prewarm(&self.device, shown, &mut self.sheets) {
+                    tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
+                }
+                let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner, dlss);
+                self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
             }
         };
@@ -438,25 +515,48 @@ impl State {
         if !window::lives(window) {
             self.lost = true;
             system::end("its window is gone");
-            return Ok(());
+            return Ok(false);
         }
         self.generated.worked = None;
-        self.catch_up()?;
+        if as_ever && self.overlaps(request) { self.goes_on_showing()? } else { self.catch_up()? }
         let chain = self.chain.as_mut().ok_or("there is no window")?;
-        if (chain.size, chain.format) != (size, shown) {
+        if resize(chain) {
             let _its = lock(&turn);
             self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             window::shows(meant);
-            chain.change(&self.device, size, shown)?;
+            chain.change(&self.device, size, shown, &mut self.pass, &mut self.sheets)?;
         }
         if let Some(through) = chain.streamline.as_mut().filter(|t| t.is_news(dlss)) {
             let _its = lock(&turn);
             through.asked(dlss);
         }
-        let panes = (self.over)(size);
+        let panes = match (&mut chain.streamline, &self.sheets.growth) {
+            _ if self.shots.bare(frame) => Vec::new(),
+            (Some(through), Some(growth)) => {
+                // A proxy always uses the engine queue. Only complete sets of panels are published.
+                match through.panels.ready(&mut self.sheets.all, growth, self.air.done(By::Engine), || (self.over)(size)) {
+                    Ok(panes) => panes,
+                    Err(why) => {
+                        // Let the normal device-lost handling report a removed device. If
+                        // only the upload failed, keep showing the last complete set.
+                        // SAFETY: a plain query on the screen's device.
+                        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                            return Err(why);
+                        }
+                        note(&mut self.whys, format!("a panel: {why}"));
+                        through.panels.shown.clone()
+                    }
+                }
+            }
+            _ => (self.over)(size),
+        };
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
         let looked = self.shots.wants(frame);
         let made = self.generates(&engines, looked, request, &mut ended)?;
+        if !made {
+            // (This one is shown as it is, behind all of the last.)
+            self.catch_up()?;
+        }
         if made || self.whose == Whose::Own {
             // (Nothing was made of it beside the next frame.)
             ended.take().inspect(|l| l.goes_on());
@@ -464,8 +564,10 @@ impl State {
         if made {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
-            frames::shown();
-            return Ok(());
+            return Ok(true);
+        }
+        if !self.air.beside.is_empty() && super::dlss_inputs::vram_trim() {
+            self.generated.trim_idle(super::card::short());
         }
         let _its = lock(&turn);
         self.waits_for_what_it_shows()?;
@@ -477,7 +579,7 @@ impl State {
         let list = flight.list.clone();
         // SAFETY: a plain query.
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
-        let (buffer, view) = &chain.targets[turn];
+        let (buffer, view) = chain.targets.get(turn).ok_or("the window has a buffer nobody named")?;
         let mut told = match &mut chain.streamline {
             Some(through) if dlss => Some(through.begins(request, looked, chain.window)),
             _ => None,
@@ -485,25 +587,37 @@ impl State {
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
+            // (These two take it in `COMMON` alone. The window's own passes read it at home.)
+            let opened = super::neural::asked() || warp::wanted();
+            if opened {
+                super::layouts::lay_open(&list, &picture, true);
+            }
             // (Before the interface and the panels come over it.)
             let worked = match self.generated.worked.take() {
                 Some(worked) => {
-                    flight.keeps.push(Box::new(worked.0.clone()));
+                    hold(&mut flight.holds.worked, &mut flight.keeps, worked.0.clone());
                     Some(worked)
                 }
                 None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), None, &mut flight.keeps),
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let white = chain.white();
+            let ui = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
             let turned = match (&mut chain.streamline, &mut told) {
                 (Some(through), Some(told)) if told.tells() => {
                     let picture = Part { texture, format: format_of_it, bright };
-                    let (device, pass, warp, keeps) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps);
-                    through.records(told, Record { device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps })
+                    let (device, pass, warp, keeps, holds) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps, &mut flight.holds);
+                    through.records(told, Record {
+                        device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds,
+                        ui, panes: &panes, sheets: &mut self.sheets, done,
+                    })
                 }
                 _ if self.generated.on() || chain.intel.is_some() => None,
                 _ => self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps),
             };
+            if opened {
+                super::layouts::lay_open(&list, &picture, false);
+            }
             if let Some(Intel { proxy, bare }) = &mut chain.intel {
                 // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
                 let laid = Laid { under: Part { texture, format: format_of_it, bright }, over: None, white, shines: None };
@@ -515,16 +629,32 @@ impl State {
                 let of = kept.as_ref().filter(|k| k.moves && drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
                 let many = generate::wanted_by(request).unwrap_or(0);
                 proxy.frame(&list, &bare.0, size, many, of.filter(|_| many > 0));
-                flight.keeps.push(Box::new((bare.0.clone(), kept.map(|k| k.copies))));
+                hold(&mut flight.holds.bare, &mut flight.keeps, bare.0.clone());
+                if let Some(kept) = kept {
+                    hold(&mut flight.holds.copies, &mut flight.keeps, kept.copies);
+                }
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
-                over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white(),
-                shines: hdr::laid_as_light(chain.bright, picture_is),
+                over: ui,
+                white,
+                shines: hdr::laid_as_light(chain.bright),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            let want_shot = self.shots.wants(frame);
+            let clean_photo = want_shot && self.shots.photo(frame);
+            let mut now = Use::Target;
+            let mut read = None;
+            if clean_photo {
+                barrier(&list, buffer, now, Use::CopiedFrom);
+                now = Use::CopiedFrom;
+                read = Some(read_back(&self.device, &list, buffer)?);
+                if !panes.is_empty() {
+                    barrier(&list, buffer, now, Use::Target);
+                    now = Use::Target;
+                }
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
@@ -533,17 +663,16 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
-            let mut now = Use::Target;
-            let read = if self.shots.wants(frame) {
+            if want_shot && !clean_photo {
                 barrier(&list, buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
-            } else {
-                None
-            };
+                read = Some(read_back(&self.device, &list, buffer)?);
+            }
             barrier(&list, buffer, now, Use::Shown);
             read
         };
+        let ids = [picture.id, over.as_ref().map_or(0, |(t, ..)| t.id)];
+        let reads = &ids[..1 + usize::from(over.is_some())];
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
@@ -554,10 +683,9 @@ impl State {
                 self.air.fly(n, &self.queue, By::Engine)?;
             }
             (Some(presents), Some(lists)) => {
-                let reads: Vec<u32> = flight.pictures.iter().map(|t| t.id).collect();
                 self.air.after(presents, By::Beside)?;
                 self.air.fly(n, presents, By::Window)?;
-                lists.is_over(&reads);
+                lists.is_over(reads);
             }
             (Some(presents), None) => {
                 // The engine's picture is finished before this reads it, and what the engine draws next comes behind this. (Neural rendering goes from
@@ -571,7 +699,7 @@ impl State {
         self.generated.plain = self.air.last[whose as usize];
         // (What may stand without work is the engine's queue: it is through with this frame where the end of it began.)
         let number = if ended.is_some() { tickhold::last() } else { tickhold::sent(&self.queue, sent) };
-        self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
+        self.sheets.sent(self.air.n);
         if let Some((bytes, footprint)) = read {
             self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
@@ -580,6 +708,7 @@ impl State {
         if let Some(through) = &mut chain.streamline {
             through.asks(told.as_mut());
         }
+        super::antilag::rendered();
         let marked = match &told {
             // (Streamline was told of the frame by this number.)
             Some(told) => {
@@ -591,12 +720,12 @@ impl State {
         tickhold::presented(marked, number);
         let makes = told.as_ref().is_some_and(Turn::makes);
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
-        tickhold::synced_to(if makes || out.loose { None } else { refresh::waited(chain.window) });
+        tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some() || makes;
         let (done, mut more) = match &mut chain.intel {
-            Some(intel) => intel.proxy.presenting(|| out.present(paced)),
-            None => (out.present(paced), 0),
+            Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
+            None => (out.present(paced, false), 0),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
@@ -606,9 +735,9 @@ impl State {
         }
         done?;
         frames::given_with(more);
+        super::rr::sync_glass_rays();
         self.shown += 1;
-        frames::shown();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -674,6 +803,10 @@ unsafe fn read_back(
     list: &ID3D12GraphicsCommandList7,
     buffer: &ID3D12Resource,
 ) -> Result<(ID3D12Resource, D3D12_SUBRESOURCE_FOOTPRINT), String> {
+    #[cfg(test)]
+    if FAIL_NEXT_READBACK.replace(false) {
+        return Err("injected picture readback failure".into());
+    }
     let (mut at, mut bytes) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0);
     let mut to: Option<ID3D12Resource> = None;
     // SAFETY: questions about a live texture, a plain creation, and a copy of all of it into a buffer made for that.
@@ -722,59 +855,147 @@ fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
 // The panels
 // ---------------------------------------------------------------------------
 
+type Uploaded = Result<Vec<Sheet>, String>;
+type Growth = Sender<(Vec<Arc<Pane>>, Sender<Uploaded>)>;
+
+#[derive(Default)]
+struct Sheets {
+    all: Vec<Sheet>,
+    /// Pixel storage beyond the shared page depends on what was painted. Only the
+    /// allocator thread enters the driver for growth, and only on a cache miss.
+    growth: Option<Growth>,
+}
+
+impl Sheets {
+    fn start(&mut self, device: &ID3D12Device) -> Result<(), String> {
+        if self.growth.is_none() {
+            let (request, jobs) = mpsc::channel::<(Vec<Arc<Pane>>, Sender<Uploaded>)>();
+            let device = device.clone();
+            std::thread::Builder::new().name("pc-panel-uploads".into()).spawn(move || {
+                for (panes, send) in jobs {
+                    let made = panes.iter().map(|pane| Sheet::new(&device, pane)).collect();
+                    // A resize or chain retirement can cancel a pending publication.
+                    let _ = send.send(made);
+                }
+            }).map_err(|e| format!("the panel upload thread: {e}"))?;
+            self.growth = Some(request);
+        }
+        Ok(())
+    }
+
+    fn request(growth: &Growth, panes: Vec<Arc<Pane>>) -> Result<Receiver<Uploaded>, String> {
+        let (send, ready) = mpsc::channel();
+        growth.send((panes, send)).map_err(|_| "the panel upload thread stopped")?;
+        Ok(ready)
+    }
+
+    /// Ordinary and generated lists need their sheet immediately. Streamline has
+    /// already published all of its sheets before recording starts.
+    fn grow(&self, device: &ID3D12Device, pane: &Arc<Pane>) -> Result<Sheet, String> {
+        let Some(growth) = &self.growth else { return Sheet::new(device, pane) };
+        let ready = Self::request(growth, vec![pane.clone()])?;
+        ready.recv().map_err(|_| "the panel upload thread stopped")??.pop().ok_or_else(|| "no panel upload".into())
+    }
+
+    /// A real submission owns every sheet reserved for it, until its signal.
+    fn sent(&mut self, n: u64) {
+        for sheet in &mut self.all {
+            if sheet.until == u64::MAX {
+                sheet.until = n;
+            }
+            sheet.previous_until = None;
+        }
+    }
+
+    /// Restore the last reader only when the recording did not go to the card. On other errors an uncertain reader stays reserved.
+    fn recover(&mut self, abandoned: bool) {
+        for sheet in &mut self.all {
+            if let Some(previous) = sheet.previous_until.take().filter(|_| abandoned) {
+                sheet.until = previous;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.all.len()
+    }
+}
+
 /// Memory of the processor's that the card reads a panel from.
 struct Sheet {
     buffer: ID3D12Resource,
+    offset: usize,
     /// Where it lies for the processor, and how many texels fit.
     at: *mut u32,
     texels: usize,
-    has: Arc<Pane>,
+    has: Option<Arc<Pane>>,
     /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
     until: u64,
+    /// Its reader before the current recording reserved it (which may still be in flight).
+    previous_until: Option<u64>,
 }
 
 // SAFETY: `at` is the buffer's own memory, which anybody may write who has the sheet.
 unsafe impl Send for Sheet {}
 
 impl Sheet {
+    fn holds(&self, pane: &Arc<Pane>) -> bool {
+        self.has.as_ref().is_some_and(|p| Arc::ptr_eq(p, pane))
+    }
+
+    fn write(&mut self, pane: &Arc<Pane>) -> Result<(), String> {
+        if pane.texels.len() > self.texels {
+            return Err("the panel does not fit its sheet".into());
+        }
+        // SAFETY: the sheet is new or its fence has passed, and the texels fit.
+        unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), self.at, pane.texels.len()) };
+        self.has = Some(pane.clone());
+        Ok(())
+    }
+
     /// Where the card finds `pane`; the card is through with every present up to `done`. A sheet has a panel for as long as that is shown; then
     /// another gets it.
-    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
+    fn of(sheets: &mut Sheets, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
         // (The card reads as many as the size says, whether they are there or not.)
         if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
             return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
         }
-        let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, pane)) {
-            Some(i) => i,
-            None => {
-                let texels = pane.texels.len();
-                let free = all.iter().position(|s| s.until <= done && s.texels >= texels);
-                let i = match free {
-                    Some(i) => i,
-                    None => {
-                        // (One that is too small is of no use any more.)
-                        all.retain(|s| s.until > done);
-                        all.push(Sheet::new(device, texels, pane.clone())?);
-                        all.len() - 1
-                    }
-                };
-                // SAFETY: there is room for as many; nobody reads it now.
-                unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), all[i].at, texels) };
-                all[i].has = pane.clone();
-                i
-            }
+        let sheet = if let Some(s) = sheets.all.iter_mut().find(|s| s.holds(pane)) {
+            s
+        } else if let Some(s) = sheets.all.iter_mut().find(|s| s.until <= done && s.texels >= pane.texels.len()) {
+            s.write(pane)?;
+            s
+        } else {
+            let sheet = sheets.grow(device, pane)?;
+            // The shared page stays with the pass even when a larger panel comes along.
+            sheets.all.retain(|s| s.offset != 0 || s.until > done);
+            sheets.all.push(sheet);
+            sheets.all.last_mut().ok_or("no sheet")?
         };
-        all[i].until = u64::MAX;
+        sheet.previous_until.get_or_insert(sheet.until);
+        sheet.until = u64::MAX;
         // SAFETY: a plain question.
-        Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
+        Ok(unsafe { sheet.buffer.GetGPUVirtualAddress() } + sheet.offset as u64)
     }
 
-    fn new(device: &ID3D12Device, texels: usize, has: Arc<Pane>) -> Result<Sheet, String> {
+    fn new(device: &ID3D12Device, pane: &Arc<Pane>) -> Result<Sheet, String> {
+        let texels = pane.texels.len();
         let (buffer, at) = Self::upload(device, 4 * texels.max(1) as u64)?;
-        Ok(Sheet { buffer, at, texels, has, until: 0 })
+        let mut sheet = Sheet { buffer, offset: 0, at, texels, has: None, until: 0, previous_until: None };
+        sheet.write(pane)?;
+        Ok(sheet)
     }
 
     fn upload(device: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, *mut u32), String> {
+        #[cfg(test)]
+        {
+            if FAIL_NEXT_UPLOAD.replace(false) {
+                return Err("injected panel upload failure".into());
+            }
+            let (psos, uploads) = PRESENT_CREATIONS.get();
+            PRESENT_CREATIONS.set((psos, uploads + 1));
+        }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
@@ -817,16 +1038,57 @@ enum By {
 
 /// One list, and what it needs until it has run.
 struct Flight {
-    allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
+    allocator: ID3D12CommandAllocator,
     /// The signal behind it, and in whose queue it was.
     until: u64,
     by: By,
     pictures: Vec<Arc<Tex>>,
     keeps: Vec<Box<dyn std::any::Any + Send>>,
+    holds: Holds,
+}
+
+/// What nearly every frame keeps has a place here, and needs no box of its own among [`Flight::keeps`].
+#[derive(Default)]
+struct Holds {
+    /// What neural rendering made of the picture.
+    worked: Option<ID3D12Resource>,
+    /// What the window shows, without what lies over the picture.
+    bare: Option<ID3D12Resource>,
+    /// The picture that Frame Warp turned.
+    own: Option<ID3D12Resource>,
+    copies: Option<Arc<generate::Copies>>,
+}
+
+impl Holds {
+    fn inputs(&mut self, keeps: &mut warp::Keeps, copies: &Arc<generate::Copies>, own: Option<&ID3D12Resource>) {
+        hold(&mut self.copies, keeps, copies.clone());
+        if let Some(own) = own {
+            hold(&mut self.own, keeps, own.clone());
+        }
+    }
+}
+
+/// `what` stays until the list has run. (Whatever has the place already does so as well.)
+fn hold<T: Send + 'static>(place: &mut Option<T>, keeps: &mut warp::Keeps, what: T) {
+    if place.is_none() && screen_opt2() { *place = Some(what) } else { keeps.push(Box::new(what)) }
 }
 
 impl Flight {
+    fn clear_holds(&mut self) {
+        self.pictures.clear();
+        self.keeps.clear();
+        self.holds = Holds::default();
+    }
+
+    fn retire_completed(&mut self, done: &[u64; 4]) {
+        let completed = done[self.by as usize];
+        // Never count device removal or an unsubmitted list as completion.
+        if self.until != 0 && completed != u64::MAX && self.until <= completed {
+            self.clear_holds();
+        }
+    }
+
     fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Flight, String> {
         // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
         let (allocator, list) = unsafe {
@@ -835,7 +1097,7 @@ impl Flight {
             list.Close().map_err(err("the present's list"))?;
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
-        Ok(Flight { allocator, list, until: 0, by: By::Engine, pictures: Vec::new(), keeps: Vec::new() })
+        Ok(Flight { allocator, list, until: 0, by: By::Engine, pictures: Vec::new(), keeps: Vec::new(), holds: Holds::default() })
     }
 }
 
@@ -849,13 +1111,15 @@ struct Air {
     all: Vec<Flight>,
     /// Those that only compute.
     beside: Vec<Flight>,
+    /// The recording that has not been submitted: its slot and whether it only computes.
+    recording: Option<(usize, bool)>,
 }
 
 impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"));
-        Ok(Air { fences: [fence()?, fence()?, fence()?, fence()?], n: 0, last: [0; 4], all: Vec::new(), beside: Vec::new() })
+        Ok(Air { fences: [fence()?, fence()?, fence()?, fence()?], n: 0, last: [0; 4], all: Vec::new(), beside: Vec::new(), recording: None })
     }
 
     /// The last number one of the queues has come to.
@@ -916,6 +1180,23 @@ impl Air {
         Ok(())
     }
 
+    /// A recording abandoned before ExecuteCommandLists never used its allocator on the card. Replace both objects in the same slot:
+    /// a partial list may not close successfully, and a list whose Close failed cannot be reset. Keep its prior, completed signal.
+    fn discard_recording(&mut self, device: &ID3D12Device) -> Result<bool, String> {
+        let Some((i, beside)) = self.recording else { return Ok(false) };
+        let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let f = &mut all[i];
+        let mut replacement = Flight::new(device, kind)?;
+        (replacement.until, replacement.by) = (f.until, f.by);
+        let Flight { list, allocator, pictures, keeps, holds, .. } = std::mem::replace(f, replacement);
+        drop(list);
+        drop(allocator);
+        drop((pictures, keeps, holds));
+        super::work::window_discarded(Self::clock(i, beside));
+        self.recording = None;
+        Ok(true)
+    }
+
     /// An open list: its place.
     fn open(&mut self, device: &ID3D12Device) -> Result<usize, String> {
         self.opened(device, false)
@@ -923,7 +1204,22 @@ impl Air {
 
     /// The same with one that only computes, if `beside`: its place among those.
     fn opened(&mut self, device: &ID3D12Device, beside: bool) -> Result<usize, String> {
+        self.discard_recording(device)?;
         let done = [By::Engine, By::Window, By::Beside, By::End].map(|by| self.done(by));
+        if !beside && super::dlss_inputs::vram_trim() {
+            // A paused NR session stops submitting compute work. Waiting for
+            // allocator reuse would pin its model until there is room to resume.
+            for flight in &mut self.beside {
+                flight.retire_completed(&done);
+            }
+            // Drop old pictures promptly under pressure, using the fence
+            // snapshot already needed to open the next list.
+            if super::card::short() {
+                for flight in &mut self.all {
+                    flight.retire_completed(&done);
+                }
+            }
+        }
         let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
         let oldest = (0..all.len()).min_by_key(|&i| all[i].until);
         let i = match oldest {
@@ -936,13 +1232,13 @@ impl Air {
         let (until, by) = (all[i].until, all[i].by);
         self.wait(until, by)?;
         let f = if beside { &mut self.beside[i] } else { &mut self.all[i] };
-        f.pictures.clear();
-        f.keeps.clear();
+        f.clear_holds();
         // SAFETY: the card is through with both.
         unsafe {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        self.recording = Some((i, beside));
         super::work::window_begins(&f.list, Self::clock(i, beside), beside);
         Ok(i)
     }
@@ -954,14 +1250,24 @@ impl Air {
 
     /// The list at `i` goes to the card, in the queue of `by` (one that only computes, if that is [`By::Beside`]).
     fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, by: By) -> Result<(), String> {
-        let f = if by == By::Beside { &mut self.beside[i] } else { &mut self.all[i] };
-        (f.until, f.by) = (self.n + 1, by);
-        super::work::window_ends(&f.list, Self::clock(i, by == By::Beside));
-        // SAFETY: a list of ours, closed here; what it uses is kept with it.
-        unsafe {
-            f.list.Close().map_err(err("the present's list closes"))?;
-            queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
+        let beside = by == By::Beside;
+        if self.recording != Some((i, beside)) {
+            return Err("the present's list is not recording".into());
         }
+        let f = if beside { &mut self.beside[i] } else { &mut self.all[i] };
+        let list: ID3D12CommandList = f.list.cast().map_err(err("the present's list"))?;
+        super::work::window_ends(&f.list, Self::clock(i, beside));
+        #[cfg(test)]
+        if FAIL_NEXT_PRESENT_CLOSE.replace(false) {
+            return Err("injected present close failure".into());
+        }
+        // SAFETY: a list of ours, closed here; what it uses is kept with it.
+        unsafe { f.list.Close().map_err(err("the present's list closes"))? };
+        // After this boundary the recording must never be discarded, even if the subsequent signal fails.
+        self.recording = None;
+        (f.until, f.by) = (self.n + 1, by);
+        // SAFETY: the list is closed and its resources are kept until its signal.
+        unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
         self.signal(queue, by).map(drop)
     }
 }
@@ -1003,8 +1309,12 @@ impl Chain {
     /// notification so they can release their buffer references before the next chain is made.
     fn retire(mut self) {
         self.targets.clear();
-        // Dropping Through notifies Streamline of the resize and releases its views.
-        drop(self.streamline.take());
+        if let Some(through) = self.streamline.take() {
+            // Drop disables and frees DLSS-G while the proxy is still alive. A
+            // dummy resize here would ask the proxy to allocate another set.
+            drop(through);
+            return;
+        }
         if self.composition.is_none() {
             // SAFETY: the present turn is locked and no list of ours still uses a back buffer.
             if let Err(e) = unsafe { self.swap.ResizeBuffers(self.count, 8, 8, self.format, flags(self.tears)) } {
@@ -1013,9 +1323,9 @@ impl Chain {
         }
     }
 
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands) -> Result<Chain, String> {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands, dlss: bool) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
-        let count = if hands == Hands::Streamlines { streamline::buffers() } else { buffers() };
+        let count = if hands == Hands::Streamlines { proxied_buffers(dlss) } else { buffers() };
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("a window's buffers"))?;
@@ -1064,9 +1374,9 @@ impl Chain {
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 1, ..Default::default() };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 2, ..Default::default() };
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            // (Behind those of the buffers: what the window shows without the interface.)
+            // (Behind the window buffers are the HUD-less image and the UI coverage mask.)
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * count as usize };
             let intel = match proxy {
@@ -1077,7 +1387,7 @@ impl Chain {
                     Some(Intel { proxy, bare: (texture, view) })
                 }
             };
-            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view));
+            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.ptr + step }));
             Chain { targets: Vec::new(), views, streamline, composition, swap, count, window, size, format, tears, bright: false, intel }
         };
         chain.take(device)?;
@@ -1110,11 +1420,21 @@ impl Chain {
         Ok(())
     }
 
+    /// Whether DLSS's pictures are asked for and Streamline has more buffers than it is to have for them: then the window gets new ones. (Resizing says it
+    /// went well with another number, but Streamline keeps the one it began with. Fewer stay when nobody asks any more: that is no reason for new ones.)
+    fn too_many(&self, dlss: bool) -> bool {
+        dlss && self.streamline.is_some() && self.count > proxied_buffers(true)
+    }
+
     /// The engine's picture has another size or format. (The card is through with every present.)
-    fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(), String> {
+    fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, pass: &mut Pass, sheets: &mut Sheets) -> Result<(), String> {
         self.targets.clear();
         if let Some(through) = &mut self.streamline {
             through.changes();
+        }
+        // Generation is off and all lists using the old format have finished.
+        if let Err(why) = pass.prewarm(device, format, sheets) {
+            tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
         }
         // SAFETY: nobody has a buffer any more.
         unsafe { self.swap.ResizeBuffers(self.count, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
@@ -1132,7 +1452,8 @@ impl Chain {
     /// What a present needs of all this. (Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so
     /// they wait for it, the newest first, as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not.)
     fn out(&self) -> Out {
-        let tears = self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING"));
+        static INTELS: OnceLock<bool> = OnceLock::new();
+        let tears = self.tears && (self.intel.is_none() || *INTELS.get_or_init(|| on("LARP_XESS_ALLOW_TEARING")));
         Out { swap: self.swap.clone(), window: self.window, size: self.size, tears, loose: false }
     }
 }
@@ -1155,13 +1476,20 @@ impl Out {
     }
 
     /// Generated frames have their own pacing, but still honour explicit VSync.
-    fn present(&self, paced: bool) -> Result<(), String> {
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+    fn present(&self, paced: bool, generated: bool) -> Result<(), String> {
+        hdr::refresh_metadata(&self.swap);
+        let even = if paced {
+            refresh::clear_holds();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
         let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
         let held = vblanks::held(self.window, alone);
+        super::antilag::present(generated);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         unsafe { self.swap.Present(interval * held, how) }.ok().map_err(err("a present"))?;
         vblanks::drain_window(&self.swap, held);
@@ -1186,6 +1514,7 @@ fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {
 // ---------------------------------------------------------------------------
 
 /// A picture of the engine's.
+#[derive(Clone, Copy)]
 struct Part<'a> {
     texture: &'a ID3D12Resource,
     format: DXGI_FORMAT,
@@ -1206,28 +1535,66 @@ struct Laid<'a> {
 // Nerr / beef-71 244bfca and 835b4ea (GPL-3.0-or-later). One upload page holds a strip of
 // aligned slots per flight. Append pages instead of replacing storage referenced by a live list.
 const CBV_STRIDE: usize = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as usize;
-const PANES: usize = 65536 / (IN_THE_AIR * CBV_STRIDE);
+const PANEL_PAGE: usize = 64 << 10;
+const PANES: usize = PANEL_PAGE / (IN_THE_AIR * CBV_STRIDE);
+// Eight constants per flight in the first 16 KiB. The rest is a mapped pixel sheet.
+// Additional panels use the same shader with inline constants, without a draw limit.
+const SHARED_PANES: usize = 8;
+const SHEET_OFFSET: usize = SHARED_PANES * IN_THE_AIR * CBV_STRIDE;
 
 #[derive(Default)]
 struct PanelSlots {
     pages: Vec<(ID3D12Resource, usize)>,
+    shared: bool,
     flight: usize,
     next: usize,
 }
 
 impl PanelSlots {
+    fn prewarm(&mut self, device: &ID3D12Device, sheets: &mut Sheets) -> Result<(), String> {
+        if self.shared {
+            // All queues settled. Release large menu sheets and their old queue's fence values.
+            sheets.all.retain(|s| s.offset != 0);
+            for sheet in &mut sheets.all {
+                sheet.has = None;
+                sheet.until = 0;
+                sheet.previous_until = None;
+            }
+        } else {
+            let (buffer, cpu) = Sheet::upload(device, PANEL_PAGE as u64)?;
+            sheets.start(device)?;
+            // A previous failure may have left lazy pages. The shared page must be page zero.
+            self.pages.clear();
+            sheets.all.clear();
+            // SAFETY: the first SHEET_OFFSET bytes belong to the disjoint CBV slots below.
+            let at = unsafe { cpu.byte_add(SHEET_OFFSET) };
+            sheets.all.push(Sheet {
+                buffer: buffer.clone(), offset: SHEET_OFFSET, at, texels: (PANEL_PAGE - SHEET_OFFSET) / 4, has: None, until: 0, previous_until: None,
+            });
+            self.pages.push((buffer, cpu as usize));
+            self.shared = true;
+        }
+        Ok(())
+    }
+
     fn slot(&self) -> (usize, usize) {
+        if self.shared {
+            return (0, (self.flight * SHARED_PANES + self.next) * CBV_STRIDE);
+        }
         (self.next / PANES, (self.flight * PANES + self.next % PANES) * CBV_STRIDE)
     }
 
     fn put(&mut self, device: &ID3D12Device, constants: &[u32; 8]) -> Result<u64, String> {
+        if self.flight >= IN_THE_AIR || self.shared && self.next >= SHARED_PANES {
+            return Err("no panel constant slot".into());
+        }
         let (page, offset) = self.slot();
         if page == self.pages.len() {
-            let (buffer, cpu) = Sheet::upload(device, (IN_THE_AIR * PANES * CBV_STRIDE) as u64)?;
+            let (buffer, cpu) = Sheet::upload(device, PANEL_PAGE as u64)?;
             self.pages.push((buffer, cpu as usize));
         }
+        let (buffer, cpu) = self.pages.get(page).ok_or("no panel constant page")?;
         self.next += 1; // Advance only after successful allocation.
-        let (buffer, cpu) = &self.pages[page];
         // SAFETY: Air::open waited for this list. Each panel has a unique slot until the next reuse.
         unsafe {
             std::ptr::copy_nonoverlapping(constants.as_ptr(), (cpu + offset) as *mut u32, constants.len());
@@ -1239,6 +1606,7 @@ impl PanelSlots {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draw {
     Picture,
+    Coverage,
     Panel,
     InlinePanel,
 }
@@ -1247,15 +1615,48 @@ struct Pass {
     signature: ID3D12RootSignature,
     pane_signature: Option<ID3D12RootSignature>,
     slots: PanelSlots,
-    /// Two views for each list, and two more for what it draws beside the window.
+    /// Independent pairs per flight for the back buffer, HUD-less image, and R8 UI coverage.
     views: ID3D12DescriptorHeap,
     /// Keep both panel pipelines alive if we fall back after recording any CBV draws.
     made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
+    /// A single snapshot for both RenoDX activation and the independently calibrated game interface.
+    renodx_ui: fn() -> Option<f32>,
+    #[cfg(test)]
+    test_lut_graded: bool,
 }
 
 impl Pass {
+    /// Called only at chain creation or after all queues have settled for a resize.
+    /// The HUD-less draw uses the window's RTV format too. Keep only this format's
+    /// pipelines; the upload page and root signatures belong to the device.
+    fn prewarm(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, sheets: &mut Sheets) -> Result<(), String> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_PANEL_PREWARM")) {
+            return Ok(());
+        }
+        // Keep every successful step. Missing pipelines and storage are retried by the draw that needs them.
+        let mut failed = Vec::new();
+        let mut report = |step: &'static str, why: String| {
+            tracing::warn!(step, why, format = format.0, "PC renderer: overlay prewarm step failed");
+            failed.push(step);
+        };
+        for (draw, step) in [(Draw::Picture, "picture"), (Draw::InlinePanel, "inline panel"), (Draw::Panel, "CBV panel")] {
+            if draw == Draw::Panel && self.pane_signature.is_none() {
+                continue;
+            }
+            if let Err(why) = self.pipeline(device, format, draw) {
+                report(step, why);
+            }
+        }
+        if let Err(why) = self.slots.prewarm(device, sheets) {
+            report("panel slots", why);
+        }
+        self.made.retain(|((of, _), _)| *of == format);
+        if failed.is_empty() { Ok(()) } else { Err(failed.join(", ")) }
+    }
+
     fn panel_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
         // screen.hlsl: cbuffer P at b0 and ByteAddressBuffer sheet at t0.
         let parameters = [D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV].map(|kind| D3D12_ROOT_PARAMETER1 {
@@ -1326,7 +1727,7 @@ impl Pass {
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 4 * IN_THE_AIR as u32,
+                NumDescriptors: 6 * IN_THE_AIR as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -1342,6 +1743,9 @@ impl Pass {
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
                 wanted: Wanted::now,
+                renodx_ui: hdr::renodx_ui,
+                #[cfg(test)]
+                test_lut_graded: false,
             })
         }
     }
@@ -1350,13 +1754,24 @@ impl Pass {
         if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, draw)) {
             return Ok(p.clone());
         }
+        #[cfg(test)]
+        if FAIL_NEXT_PIPELINE.get() == Some(draw) {
+            FAIL_NEXT_PIPELINE.set(None);
+            return Err("injected pipeline failure".into());
+        }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
-        let pane = draw != Draw::Picture;
+        let pane = matches!(draw, Draw::Panel | Draw::InlinePanel);
+        let pixel: &[u8] = match draw {
+            Draw::Coverage => include_bytes!("../../shaders/screen_ui_alpha.dxil"),
+            Draw::Picture => TEXEL,
+            _ if format == DXGI_FORMAT_R8_UNORM => include_bytes!("../../shaders/screen_ui_pane.dxil"),
+            _ => PANE,
+        };
         let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(signature.clone())),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(pixel),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1372,6 +1787,11 @@ impl Pass {
             blend.BlendEnable = true.into();
             (blend.SrcBlend, blend.DestBlend, blend.BlendOp) = (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
             (blend.SrcBlendAlpha, blend.DestBlendAlpha, blend.BlendOpAlpha) = (D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD);
+        }
+        #[cfg(test)]
+        {
+            let (psos, uploads) = PRESENT_CREATIONS.get();
+            PRESENT_CREATIONS.set((psos + 1, uploads));
         }
         // SAFETY: a description that lives for the call, with programs of ours.
         let made = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
@@ -1397,7 +1817,11 @@ impl Pass {
     ) -> Result<(), String> {
         let ([x, y], [width, height]) = (pane.at, pane.size);
         let constants = [x, y, width, height, white.to_bits(), 0, 0, 0];
-        let panel = if self.pane_signature.is_some() {
+        // The extra pass precedes the regular panel CBV allocation. Its constants are inline.
+        let panel = if self.pane_signature.is_some()
+            && format != DXGI_FORMAT_R8_UNORM
+            && (!self.slots.shared || self.slots.next < SHARED_PANES)
+        {
             self.pipeline(device, format, Draw::Panel)
                 .and_then(|p| self.slots.put(device, &constants).map(|va| (p, va)))
                 .inspect_err(|why| tracing::warn!("PC renderer: falling back to inline panel constants: {why}"))
@@ -1408,8 +1832,8 @@ impl Pass {
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
-            if let Some((pipeline, va)) = panel {
-                list.SetGraphicsRootSignature(self.pane_signature.as_ref().unwrap());
+            if let (Some((pipeline, va)), Some(signature)) = (panel, &self.pane_signature) {
+                list.SetGraphicsRootSignature(signature);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootConstantBufferView(0, va);
             } else {
@@ -1448,14 +1872,18 @@ impl Pass {
         const UNDER_IS_BRIGHT: u32 = 8;
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
-        let pipeline = self.pipeline(device, format, Draw::Picture)?;
-        let beside_the_window = n >= IN_THE_AIR as u32;
+        const RENODX: u32 = 64;
+        const LUT_GRADED: u32 = 128;
+        let coverage = format == DXGI_FORMAT_R8_UNORM;
+        let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
+        let beside_the_window = coverage || n >= IN_THE_AIR as u32;
         if !beside_the_window {
             // Both the ordinary and generated present call draw once before all their lay calls.
             self.slots.flight = n as usize;
             self.slots.next = 0;
         }
-        let slot = 2 * (n % (2 * IN_THE_AIR as u32));
+        let pair = if coverage { (2 * IN_THE_AIR) as u32 + n % IN_THE_AIR as u32 } else { n % (2 * IN_THE_AIR as u32) };
+        let slot = 2 * pair;
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
@@ -1478,6 +1906,16 @@ impl Pass {
                 true if !bright => UNDER_IS_BRIGHT,
                 _ => 0,
             };
+            let ui_nits = if bright { (self.renodx_ui)() } else { None };
+            if ui_nits.is_some() {
+                what |= RENODX;
+                let graded = hdr::lut_active();
+                #[cfg(test)]
+                let graded = graded || self.test_lut_graded;
+                if graded {
+                    what |= LUT_GRADED;
+                }
+            }
             if let Some(over) = &laid.over {
                 what |= COVERED
                     | match over.bright {
@@ -1498,6 +1936,7 @@ impl Pass {
                 tequila_input::interface_at(canvas.interface(places[0]));
             }
             let [fit, radar, edge] = places.map(f32::to_bits);
+            let [first, last] = wanted.across(own).map(f32::to_bits);
             let [left, top] = canvas.at.map(|n| (n as f32).to_bits());
             // (Only beside an interface there is something to make black.)
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
@@ -1507,7 +1946,8 @@ impl Pass {
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let constants: [u32; TEXEL_WORDS] = [
                 slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
+                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), ui_nits.or(laid.shines).unwrap_or(0.0).to_bits(), red, green, blue,
+                hdr::peak().to_bits(), first, last,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
@@ -1536,9 +1976,18 @@ impl Shots for Asked {
         pictures::wanted(frame)
     }
 
+    fn photo(&self, frame: u64) -> bool {
+        pictures::photo(frame)
+    }
+
     fn take(&self, frame: u64, shot: Shot) {
         let bend = pictures::photo(frame);
         pictures::give(frame, move || Self::texels(&shot, bend));
+    }
+
+    /// (The game's Photo Mode hides its own interface, too. Our screenshot key keeps the panels.)
+    fn bare(&self, frame: u64) -> bool {
+        pictures::photo(frame)
     }
 }
 
@@ -1596,6 +2045,23 @@ fn dimmed(c: [f64; 3], white: f64, bend: bool) -> [f64; 3] {
 }
 
 #[test]
+fn a_transient_hwnd_failure_keeps_streamline_and_a_broken_window_can_retry() {
+    use Hands::{Streamlines, Windows};
+
+    for failures in 0..=3 {
+        let mut tried = Vec::new();
+        let mut left = false;
+        let made = make_chain(Streamlines, |owner| {
+            tried.push(owner);
+            if tried.len() <= failures { Err("unavailable".into()) } else { Ok(owner) }
+        }, |_| left = true);
+        assert_eq!(tried, [Streamlines, Streamlines, Windows][..(failures + 1).min(3)]);
+        assert_eq!(made.ok(), [Some(Streamlines), Some(Streamlines), Some(Windows), None][failures]);
+        assert_eq!(left, failures == 2);
+    }
+}
+
+#[test]
 fn panel_slots_are_disjoint_across_flights_and_grow_without_a_draw_limit() {
     let mut slots = PanelSlots::default();
     let mut used = std::collections::HashSet::new();
@@ -1636,6 +2102,91 @@ fn a_panel_pipeline_can_grow_its_upload_without_replacing_a_live_page() {
 }
 
 #[test]
+fn chain_setup_warms_the_first_panel_and_format_changes_before_any_overlay() {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+    use windows::core::w;
+
+    struct NoShots;
+    impl Shots for NoShots {
+        fn wants(&self, _: u64) -> bool { false }
+        fn take(&self, _: u64, _: Shot) { unreachable!() }
+    }
+    fn hidden([w, h]: [u32; 2]) -> Option<usize> {
+        // SAFETY: a hidden window of a system class on this test thread.
+        unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, w as i32, h as i32, None, None, None, None) }
+            .ok().map(|hwnd| hwnd.0 as usize)
+    }
+    fn panels(_: [u32; 2]) -> Vec<Arc<Pane>> {
+        let small = Arc::new(Pane { at: [1, 1], size: [8, 8], texels: vec![0xff00_ff00; 64] });
+        // More than a page of pixels, and more draws than the shared CBV strip.
+        let large = Arc::new(Pane { at: [0; 2], size: [256, 128], texels: vec![0x8000_0080; 256 * 128] });
+        let mut all = vec![small; SHARED_PANES + 1];
+        all.push(large);
+        all
+    }
+
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
+        gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer");
+    }
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(NoShots), hidden, |_| vec![]).unwrap();
+    let warm = super::dlss_inputs::says("LARP_PC_PANEL_PREWARM");
+    let cbv = super::dlss_inputs::says("LARP_PC_PANEL_CBV");
+    lock(&screen.0).apart = || false;
+    for (i, format) in [28, 24, 87, 10, 28].into_iter().enumerate() {
+        let object = 0x100 + i;
+        let _texture = textures.of(object, &[3, 0, 0, 0, 256, 0, 128, 1 | 1 << 16, format, 1, 0, 0, 5, 0]).unwrap();
+        let plane = Plane { token: 0, count: 1, resources: &object, part: [0; 2], colours: 0, rest: [0; 7] };
+        let mut s = lock(&screen.0);
+        s.over = |_| vec![];
+        assert!(s.show(std::slice::from_ref(&plane), None).unwrap());
+        let format = shown_as(format).unwrap();
+        assert_eq!(s.chain.as_ref().unwrap().format, format);
+        let has = |draw| s.pass.made.iter().any(|(key, _)| *key == (format, draw));
+        assert!(has(Draw::Picture));
+        if warm {
+            assert_eq!(has(Draw::Panel), cbv);
+            assert!(has(Draw::InlinePanel));
+            assert_eq!(s.pass.made.len(), 2 + usize::from(cbv));
+            assert_eq!(s.pass.slots.pages.len(), 1);
+            let (page, _) = &s.pass.slots.pages[0];
+            // SAFETY: both references are held by the screen.
+            assert_eq!(unsafe { page.GetDesc().Width }, PANEL_PAGE as u64);
+            assert_eq!(page, &s.sheets.all[0].buffer);
+            if i == 0 {
+                assert!(s.sheets.all[0].has.is_none());
+                assert_eq!(s.pass.slots.next, 0);
+            }
+        } else if i == 0 {
+            assert!(!has(Draw::Panel) && !has(Draw::InlinePanel));
+            assert!(s.pass.slots.pages.is_empty() && s.sheets.all.is_empty());
+        }
+        let before = PRESENT_CREATIONS.get();
+        for visible in [true, false, true] {
+            s.over = if visible { panels } else { |_| vec![] };
+            assert!(s.show(std::slice::from_ref(&plane), None).unwrap());
+            assert!(s.whys.is_empty(), "{:?}", s.whys);
+            if warm {
+                assert_eq!(PRESENT_CREATIONS.get(), before, "pipeline or upload created on the presenting thread");
+                assert_eq!(s.pass.slots.next, if visible && cbv { SHARED_PANES } else { 0 });
+                assert_eq!(s.pass.slots.pages.len(), 1);
+            } else if i == 0 {
+                let (psos, uploads) = PRESENT_CREATIONS.get();
+                assert!(psos > before.0 && uploads > before.1, "rollback must exercise the lazy path");
+            }
+        }
+        s.settle().unwrap();
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+    let window = lock(&screen.0).chain.as_ref().unwrap().window;
+    drop(screen);
+    // SAFETY: created on this thread and no longer used for presents.
+    unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
 fn borderless_frame_generation_keeps_picture_dimensions() {
     let picture = [3840, 2160];
     let meant = [1920, 1080];
@@ -1646,4 +2197,4 @@ fn borderless_frame_generation_keeps_picture_dimensions() {
 
 #[cfg(test)]
 #[path = "screen_tests.rs"]
-mod tests;
+pub(super) mod tests;

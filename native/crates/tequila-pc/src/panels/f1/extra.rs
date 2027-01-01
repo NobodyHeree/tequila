@@ -7,6 +7,7 @@
 //! Administrator).
 
 use crate::panels::f1::base::ours;
+use crate::settings;
 use std::sync::Mutex;
 
 use super::State;
@@ -141,6 +142,27 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// `LARP_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
+/// Depth of field is one of them, and can also be had in cutscenes alone.
+const DEPTH_OF_FIELD: &[(&str, &str)] = &[("0", "menu.choice.off"), ("cutscenes", "look.start.depth_of_field.cutscenes"), ("1", "menu.choice.on")];
+
+/// The row of the outputs, of which [`values`] says how many there are.
+const OUTPUTS: &str = "audio_device";
+/// The one Windows names, then the outputs by their places (`crate::settings::sound`).
+const AUDIO_DEVICES: &[(&str, &str)] = &[
+    ("default", "look.audio.default"),
+    ("#1", "#1"), ("#2", "#2"), ("#3", "#3"), ("#4", "#4"), ("#5", "#5"), ("#6", "#6"), ("#7", "#7"), ("#8", "#8"), ("#9", "#9"), ("#10", "#10"), ("#11", "#11"), ("#12", "#12"),
+];
+/// The volume, whole first.
+const VOLUMES: &[(&str, &str)] = &[
+    ("100%", "100%"), ("95%", "95%"), ("90%", "90%"), ("85%", "85%"), ("80%", "80%"), ("75%", "75%"), ("70%", "70%"), ("65%", "65%"), ("60%", "60%"), ("55%", "55%"), ("50%", "50%"), ("45%", "45%"), ("40%", "40%"), ("35%", "35%"), ("30%", "30%"), ("25%", "25%"), ("20%", "20%"), ("15%", "15%"), ("10%", "10%"), ("5%", "5%"), ("0%", "0%"),
+];
+
+/// The values row `i` has now: of the outputs only those there are.
+pub(super) fn values(i: usize) -> &'static [(&'static str, &'static str)] {
+    let all = STARTS[i].values;
+    if STARTS[i].key == OUTPUTS { &all[..(ours::choices(OUTPUTS) + 1).min(all.len())] } else { all }
+}
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -274,6 +296,43 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
+    // The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it (tequila_input::gin_feel, touchpad, ps5_trigger, frame).
+    Start {
+        key: "haptics_boost",
+        store: Store::Menu,
+        values: &[
+            ("off", "menu.choice.off"),
+            ("low", "look.boost.low"),
+            ("medium", "look.boost.medium"),
+            ("high", "look.boost.high"),
+            ("max", "look.boost.max"),
+        ],
+        first: Some("LARP_HAPTICS_BOOST"),
+    },
+    Start {
+        key: "ds_trigger_boost",
+        store: Store::Menu,
+        values: &[("0", "10 (PS5)"), ("12", "12"), ("15", "15"), ("18", "18"), ("20", "20 (max)")],
+        first: Some("LARP_DS_TRIGGER_BOOST"),
+    },
+    Start {
+        key: "ds_touchpad",
+        store: Store::Menu,
+        values: &[
+            ("on", "look.touchpad.both"),
+            ("map", "look.touchpad.map"),
+            ("swipes", "look.touchpad.swipes"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TOUCHPAD"),
+    },
+    Start {
+        key: "ds_touch_speed",
+        store: Store::Menu,
+        values: &[("1", "1x"), ("0.5", "0.5x"), ("0.75", "0.75x"), ("1.5", "1.5x"), ("2", "2x"), ("3", "3x")],
+        first: Some("LARP_DS_TOUCH_SPEED"),
+    },
+    Start { key: "pad_background", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAD_BACKGROUND") },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     // Automatic tries Streamline where available. Keep an explicit NGX choice as "tequila" (see share).
     Start {
@@ -344,7 +403,8 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")],
         first: Some("LARP_DLSS_PRESET"),
     },
-    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
+    Start { key: "hdr", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "HDR10"), ("2", "RenoDX HDR")], first: Some("LARP_HDR") },
+    Start { key: "dolby_vision", store: Store::Menu, values: &[("off", "menu.choice.off"), ("auto", "menu.choice.auto"), ("on", "menu.choice.on")], first: Some("LARP_DOLBY_VISION") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
     // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
     Start {
@@ -498,10 +558,9 @@ pub(super) const STARTS: &[Start] = &[
     // F1 > Display and info > Power: the render and recording threads held at highest
     // priority (`crate::panels::f1::base::modules::recordside`); off by default (it can starve the sound threads).
     Start { key: "record_side", store: Store::Menu, values: OFF_ON, first: Some("LARP_RECORD_SIDE") },
-    // F1 > Display and info > Achievements: off, none are kept or shown and the
-    // pause menu has no Achievements entry (`crate::panels::f1::base::achievements::enabled`), from the next start.
+    // F1 > Display and info > Achievements: off, none are kept or shown
+    // (`crate::panels::f1::base::achievements::enabled`), from the next start.
     Start { key: "achievements", store: Store::Menu, values: OFF_ON, first: Some("LARP_ACHIEVEMENTS") },
-    Start { key: "pause_entries", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAUSE_ENTRIES") },
     // F1 > Display and info > Screenshots: where the screenshot key saves
     // (`crate::panels::f1::base::modules::display`, read at each shot).
     Start {
@@ -523,6 +582,29 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "look.dsp_gain.default"), ("1.5", "1.5"), ("2", "2"), ("3", "3"), ("4", "4")],
         first: Some("LARP_DSP_GAIN"),
     },
+    // The Sound page of COROQ 1.5.1 (rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, GPL-3.0-or-later). The outputs are those the PC has: `values`.
+    Start { key: OUTPUTS, store: Store::Menu, values: AUDIO_DEVICES, first: Some("LARP_AUDIO_DEVICE") },
+    Start { key: "audio_volume", store: Store::Menu, values: VOLUMES, first: Some("LARP_AUDIO_VOLUME") },
+    Start { key: "audio_mute_background", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_MUTE_BACKGROUND") },
+    Start {
+        key: "audio_speakers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("stereo", "look.audio.stereo"), ("5.1", "5.1"), ("7.1", "7.1")],
+        first: Some("LARP_AUDIO_SPEAKERS"),
+    },
+    Start {
+        key: "audio_latency",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("low", "look.audio.latency.low"), ("safe", "look.audio.latency.safe")],
+        first: Some("LARP_AUDIO_LATENCY"),
+    },
+    Start {
+        key: "audio_cores",
+        store: Store::Menu,
+        values: &[("fast", "look.audio.cores.fast"), ("primary", "look.audio.cores.primary"), ("all", "look.audio.cores.all")],
+        first: Some("LARP_AUDIO_CORES"),
+    },
+    Start { key: "audio_realtime", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_REALTIME") },
     // Darner's Controls rows (its F1 menu): MOUSE CAPTURE, DIRECT MOUSE AIM,
     // MAP KEY SPEED (live), ENGLISH KEYBOARD, OTHER CONTROLLERS and STADIA
     // CONTROLLER. `darner run` hands each to the next start as its variable.
@@ -616,19 +698,26 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "screen_gradient", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_SCREEN_GRADIENT") },
     Start { key: "screen_overlay", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_SCREEN_OVERLAY") },
     Start { key: "lens_flare", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_LENS_FLARE") },
-    Start { key: "depth_of_field", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_DOF") },
+    Start { key: "depth_of_field", store: Store::Menu, values: DEPTH_OF_FIELD, first: Some("LARP_NO_DOF") },
     // Shown by default, unlike the rows above: off (`LARP_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_HEAT_HAZE") },
-    // DLSS Ray Reconstruction (`LARP_RR=1`): off by default, at the next start.
-    Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("LARP_RR") },
-    // Its model (`LARP_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
-    // current driver; E on one older than 580), or the transformer presets D and E.
+    Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
+    Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
+    Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
+    // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
+    Start {
+        key: "ray_reconstruction",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "menu.choice.on"), (larp_game::settings::RR_FORCE, "look.start.ray_reconstruction.force")],
+        first: Some("LARP_RR"),
+    },
+    // Native accepts the Classic LARP_RR_PRESET when its own override is absent.
     Start {
         key: "rr_preset",
         store: Store::Menu,
-        values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
-        first: Some("LARP_RR_PRESET"),
+        values: &[("auto", "Auto (E · Perf: F)"), ("f", "F"), ("e", "E"), ("d", "D")],
+        first: Some("LARP_DLSS_RR_PRESET"),
     },
     Start {
         key: "weather",
@@ -703,6 +792,8 @@ pub(super) fn name(text: &'static str) -> &'static str {
 }
 
 /// A row of the menu's own file as `darner run`'s tests see it.
+// (Darner's tests of its start go through them; `base::begin` has that part here.)
+#[allow(dead_code)]
 pub struct StartRow {
     pub key: &'static str,
     /// The values the menu can keep: every one but the row's default.
@@ -713,6 +804,8 @@ pub struct StartRow {
 /// The rows of the menu's own file that set a variable at the start and can be changed in
 /// this build: `darner run` must hand on every value of `kept`, or the row shows a choice
 /// the run does not make (its tests go through them).
+// (As [`StartRow`].)
+#[allow(dead_code)]
 pub fn start_rows() -> Vec<StartRow> {
     STARTS
         .iter()
@@ -828,7 +921,7 @@ pub(super) fn fixed(i: usize) -> bool {
         // These environment values supply defaults. The controls file wins.
         return false;
     }
-    match super::base::at_once::variable(STARTS[i].key).or(STARTS[i].first) {
+    match super::base::at_once::variable(STARTS[i].key).or(STARTS[i].first).map(crate::settings::variable) {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         // Set by the user, or because of the Controls choice (a DualSense picked
         // fixes its pads and prompts), not from the menu's own row.
@@ -846,7 +939,7 @@ pub(super) fn shown(s: &State, i: usize) -> usize {
     let kept = super::picture::current(s, i);
     let o = &STARTS[i];
     let var = o.first.filter(|first| !first.starts_with("--") && !ours::is(o.key));
-    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(var).ok());
+    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(crate::settings::variable(var)).ok());
     shown_of(o, value.as_deref(), kept)
 }
 
@@ -859,6 +952,19 @@ fn shown_of(o: &Start, value: Option<&str>, kept: usize) -> usize {
         .and_then(|value| token_of(o, value))
         .and_then(|token| o.values.iter().position(|(v, _)| *v == token))
         .unwrap_or(kept)
+}
+
+#[test]
+fn rr_row_shows_explicit_f_and_distinguishes_it_from_auto() {
+    let row = &STARTS[start("rr_preset").unwrap()];
+    assert_eq!(row.first, Some("LARP_DLSS_RR_PRESET"));
+    for (value, token) in [("0", "auto"), ("D", "d"), ("5", "e"), (" F ", "f"), ("6", "f")] {
+        assert_eq!(row.values[shown_of(row, Some(value), usize::MAX)].0, token);
+        // The Classic name for it means the same.
+        let classic = Start { first: Some("LARP_RR_PRESET"), ..*row };
+        assert_eq!(row.values[shown_of(&classic, Some(value), usize::MAX)].0, token);
+    }
+    assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "f", "e", "d"]);
 }
 
 /// The row token a launcher's `value` for the row's variable means.
@@ -887,10 +993,11 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     match var {
         "LARP_DLSS_PRESET" => Some(crate::panels::f1::base::gpu::dlss::preset_label(v).to_ascii_lowercase()),
         // NGX's default (0) is the row's Auto; an unknown preset also asks the default.
-        "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
-            0 => Some(String::new()),
+        "LARP_DLSS_RR_PRESET" | "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
+            0 => Some("auto".to_owned()),
             4 => Some("d".to_owned()),
             5 => Some("e".to_owned()),
+            6 => Some("f".to_owned()),
             _ => None,
         },
         // The variable's words (`crate::panels::f1::base::gpu::slfg`) as the row's.
@@ -923,6 +1030,8 @@ fn adapter_token(cards: &[String], requested: &str, active: Option<&str>) -> Opt
 
 /// Whether a start option's variable, of the value `value`, chooses for it:
 /// set and not blank (cmd keeps the space of `set LARP_CONTROLS= && ...`).
+// (Darner's start asks it; `base::begin` looks for itself here.)
+#[allow(dead_code)]
 pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
@@ -983,6 +1092,11 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "keep_awake",
     "dark_title",
     "dsp_gain",
+    "audio_device",
+    "audio_volume",
+    "audio_mute_background",
+    "audio_speakers",
+    "audio_latency",
     "hdr_paper_white",
 ];
 
@@ -1227,26 +1341,68 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     tracing::info!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
-/// Alt+Enter switched the window (`crate::panels::f1::base::gpu::on_alt_enter`): the display
-/// mode is kept as the menu's row keeps it, so the row shows what is on the
-/// screen and the next start opens in it. Nothing is kept while the
-/// environment or the command line fixes the option, as it goes first at the
-/// next start anyway.
-pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
-    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
-        return;
+/// Alt+Enter switched the window (`crate::system::window`): `display_mode` follows it, so that F1 and F10 show what is on the screen and the next start
+/// opens in it. An environment variable that says the option goes first at the next start anyway: nothing is kept then.
+pub(crate) fn alt_enter_switched(borderless: bool) {
+    let _ = keep_window_mode(borderless);
+}
+
+/// The choice counts at once on the caller's thread; the file is written via `keep_later` on another thread, matching F7/F3 so rapid toggles never race.
+fn keep_window_mode(borderless: bool) -> Option<std::thread::JoinHandle<()>> {
+    const KEY: &str = "display_mode";
+    let word = if borderless { "borderless" } else { "windowed" };
+    let row = &STARTS[start(KEY)?];
+    if ours::fixed(KEY) {
+        tracing::info!("settings: Alt+Enter: {KEY} is not kept, the environment says it");
+        return None;
+    }
+    // (No value: there are no settings.)
+    if row.values.get(ours::now(KEY, row.values)?)?.0 == word {
+        return None;
+    }
+    match settings::choose_later(KEY, word) {
+        Ok(handle) => {
+            crate::panels::changed();
+            handle
+        }
+        Err(why) => {
+            tracing::warn!("settings: Alt+Enter: {KEY}: {why}");
+            None
+        }
+    }
+}
+
+#[test]
+fn alt_enter_is_kept_and_both_menus_show_it() {
+    let _alone = settings::alone();
+    let folder = std::env::temp_dir().join(format!("tequila-alt-enter-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\nhdr = off\n").unwrap();
+    settings::load(file.clone());
+    let row = &STARTS[start("display_mode").unwrap()];
+    // F1's row and F10's option.
+    let shown = || {
+        let f10 = settings::shown().into_iter().find(|o| o.def.key == row.key).unwrap();
+        (row.values[ours::now(row.key, row.values).unwrap()].0, f10.pick.map(|i| f10.def.choices[i].text))
     };
-    if fixed(i) {
-        return;
-    }
-    let o = &STARTS[i];
-    let wanted = if borderless { "borderless" } else { "windowed" };
-    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
-    if current(s, i) == to {
-        return;
-    }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    tracing::info!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    let kept = || std::fs::read_to_string(&file).unwrap();
+    assert_eq!(shown(), ("borderless", None));
+    // It is so already: the file stays as the player has it.
+    assert!(keep_window_mode(true).is_none() && !kept().contains("display_mode"));
+    let first = keep_window_mode(false).unwrap();
+    assert_eq!(shown(), ("windowed", Some("windowed")), "before the disk has it");
+    first.join().unwrap();
+    assert!(kept().contains("display_mode = windowed") && kept().contains("hdr = off"), "{}", kept());
+    // Several in a row, while somebody else writes: the last one stands, in the menus and in the file.
+    let busy = settings::hold_writes();
+    let all: Vec<_> = [true, false, true].into_iter().filter_map(keep_window_mode).collect();
+    assert_eq!((all.len(), shown()), (3, ("borderless", Some("borderless"))));
+    drop(busy);
+    all.into_iter().for_each(|one| one.join().unwrap());
+    assert_eq!(shown(), ("borderless", Some("borderless")));
+    assert!(kept().contains("display_mode = borderless") && !kept().contains("windowed"), "{}", kept());
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[

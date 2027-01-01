@@ -32,7 +32,7 @@ use base::game::settings::{SETTINGS, Setting, Target, When, size_of};
 use crate::settings;
 
 pub use extra::{by_menu, set_by_menu};
-pub(crate) use extra::set_by_rows;
+pub(crate) use extra::{alt_enter_switched, set_by_rows};
 pub(crate) use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input_with_state};
 
 /// An option's value: one of its choices, or none, which is what it is by itself.
@@ -57,6 +57,8 @@ impl Opt {
         crate::settings::held_until_start(self.def.key).map_or(self.def.when, When::Start)
     }
 
+    // (Darner's log says it so; the menu shows `display_text`.)
+    #[allow(dead_code)]
     fn text(&self, pick: Pick) -> String {
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => self.def.choices[i].text.to_owned(),
@@ -71,6 +73,8 @@ impl Opt {
         let with = |word: &str, value: String| format!("{} ({value})", i18n::text(word));
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => display_choice(self.def.target, self.def.choices[i].text),
+            // A render scale between the steps, from the launcher's slider.
+            (None, _, Some(v)) if self.def.target == Target::UpscalerScale && self.def.choices.iter().all(|c| (c.value - v).abs() >= 1e-4) => format!("{:.0}%", v * 100.0),
             (None, Some(_), _) if matches!(self.def.target, Target::Upscaler | Target::FrameGenerator) => with("menu.value.default", i18n::text("menu.default.dlss_or_fsr").to_owned()),
             (None, Some(usual), _) => with("menu.value.default", display_choice(self.def.target, usual)),
             (None, None, Some(v)) => with("menu.value.title", self.number(v)),
@@ -115,6 +119,11 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
+}
+
+/// F3 shows and hides the figures: this menu is the one that is wanted, and it has that key (`panels::message`).
+pub(crate) fn has_f3() -> bool {
+    super::tequila::others()
 }
 
 fn set_menu_open(open: bool) {
@@ -162,11 +171,17 @@ fn renew(s: &mut State) {
             continue;
         };
         o.ready = true;
-        o.wanted = is.pick;
-        o.running = is.running;
+        o.wanted = same_choice(is.def, is.pick, o.def);
+        o.running = same_choice(is.def, is.running, o.def);
         o.title = o.def.choices.iter().find(|c| c.text == is.usual).map(|c| c.value).or_else(|| is.usual.parse().ok());
         o.env = is.fixed.as_ref().map(|(value, _)| (value.clone(), parse(o.def, value).flatten().map_or(0.0, |i| o.def.choices[i].value)));
     }
+}
+
+/// The choice of `to` that `pick` is of `from`, by its text: the places in the two lists need not be the same.
+fn same_choice(from: &larp_game::settings::Setting, pick: Pick, to: &Setting) -> Pick {
+    let text = from.choices.get(pick?)?.text;
+    to.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text))
 }
 
 /// The player chose for an option, for good or (`keep` is not set) until the menu takes it back.
@@ -179,12 +194,15 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
     if opt.def.target == Target::Language {
         let tag = to.map(|i| opt.def.choices[i].text);
         i18n::set_language(tag);
+        tequila_overlay::overlay::clear_perf_caches();
         if keep {
             menu::set_value(s, key, tag);
         }
         return renew(s);
     }
-    let went = if keep { settings::choose(key, to) } else { settings::try_out(key, to.map_or("default", |i| opt.def.choices[i].text)) };
+    // (By the choice's text, never by its place in this menu's list.)
+    let text = to.map_or("default", |i| opt.def.choices[i].text);
+    let went = if keep { settings::named(key, text).and_then(|pick| settings::choose(key, pick)) } else { settings::try_out(key, text) };
     if let Err(why) = went {
         tracing::warn!("menu: {key}: {why}");
         s.menu.note = Some(why);
@@ -217,12 +235,28 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::FrameGeneration | Target::FrameGenerator => crate::render::generate::status(),
+        Target::UpscalerScale => settings::drawn_status(),
         _ => String::new(),
     }
 }
 
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
+}
+
+/// A row of the menu's own file set from elsewhere (the F10 menu's controller rows), so that the next start
+/// begins with it ([`base::begin`]) and this menu shows it too.
+pub(crate) fn keep_row(key: &str, value: &str) {
+    match STATE.try_lock() {
+        Ok(mut s) => match s.as_mut() {
+            Some(s) => {
+                menu::set_value(s, key, Some(value));
+                tracing::info!("settings       menu: {key} = {value} (kept for the next start)");
+            }
+            None => tracing::info!("settings       menu: {key} not kept, the menu has no file yet"),
+        },
+        Err(_) => tracing::info!("settings       menu: {key} not kept, the menu is busy"),
+    }
 }
 
 /// A file's text, in whatever way an editor wrote it.
@@ -243,7 +277,7 @@ fn menu_value(settings: &Path, key: &str) -> Option<String> {
 }
 
 /// Keys of the settings file that are no option of the menu.
-const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "pad_menu", "pad_menu_chord"];
 
 /// Writes a file's text, through a new one put in its place.
 /// The settings' file as it is now, before the menu puts lines of its own into it: `crate::settings` writes it too. `false`: it could not be read, and

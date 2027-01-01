@@ -1920,7 +1920,7 @@ struct Scratch {
     layer: Option<Box<LayerUpload>>,
 }
 
-type LayerWords = [u32; crate::tonemap::LAYER_CONSTANTS_DWORDS as usize];
+type LayerWords = [u32; 36];
 
 /// Immutable per-list upload. The address can be reused even across
 /// signatures, but Sent still decides whether the new root needs a set.
@@ -9257,7 +9257,7 @@ impl State {
         // for a pipeline a stage of which declares them (`HostPipeline::layer_constants`;
         // always `None` otherwise). A bind cache hit keeps this bind's upload and argument.
         if let Some(param) = p.layer_constants
-            && !self.layer_constants(list, compute, param)
+            && !self.layer_constants(list, compute, param, p.reno4, p.stages.first().map_or("", |s| s.shader.hash.as_str()))
         {
             return false;
         }
@@ -9282,11 +9282,12 @@ impl State {
         true
     }
 
-    /// Uploads the layer's constants (`crate::tonemap::constants`, 32 dwords) to the list's
+    /// Uploads the layer constants with space for all 36 LUT dwords to the list's
     /// scratch memory and sets them as root CBV `param`. False (the draw dropped) without
     /// scratch space.
-    fn layer_constants(&mut self, list: &HostList, compute: bool, param: u32) -> bool {
-        let values = crate::tonemap::constants();
+    fn layer_constants(&mut self, list: &HostList, compute: bool, param: u32, reno4: bool, hash: &str) -> bool {
+        let baker = compute && crate::tonemap::lut_builder(hash);
+        let values = crate::tonemap::layer_words(reno4);
         let bytes = std::mem::size_of_val(&values);
         let gpu = LayerUpload::resolve(&mut self.scratch.layer, list.id(), &values, || {
             let (gpu, mapped) = list.scratch(bytes as u64)?;
@@ -9301,6 +9302,7 @@ impl State {
         // SAFETY: the open list owns the 256-byte aligned scratch upload
         // until reset, and has the root signature of `param` set.
         unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+        if baker { crate::tonemap::lut_bound(values[15] != 0, hash, &values); }
         crate::tonemap::DRAWS.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -14710,6 +14712,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::planes::grades() {
+            self.grade_scene(list);
+        }
         let prepared = self.prepare_for(list, false);
         let ready = prepared.is_some();
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
@@ -14958,6 +14963,21 @@ impl State {
         true
     }
 
+    /// RenoDX HDR: before the title lays its interface over the scene, the
+    /// scene is graded (`crate::planes`); then what the draw needs is set anew.
+    #[cold]
+    fn grade_scene(&mut self, list: &HostList) {
+        let [record] = self.target_views.as_slice() else { return };
+        if self.depth_view.is_some() {
+            return;
+        }
+        let Some(p) = Self::direct_pipeline(self.pipeline as This, false) else { return };
+        let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+        if crate::planes::grade_scene(list, record.resource, record.desc().as_ref(), hashes) {
+            self.after_foreign(list);
+        }
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -14972,6 +14992,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if crate::planes::grades() {
+            self.grade_scene(list);
+        }
         let draw = resolve_indexed(self.topology, || {
             Self::direct_pipeline(self.pipeline as This, false).map(|p| (p, p.rects))
         });
@@ -16790,7 +16813,7 @@ mod tests {
     #[test]
     fn layer_upload_reuses_only_exact_live_words_without_overwriting_prior_draws() {
         let mut state = State::default();
-        let mut words = LayerWords::default();
+        let mut words: LayerWords = [0; 36];
         let cache = &mut state.scratch.layer;
         assert_eq!(LayerUpload::resolve(cache, 1, &words, || Some(256)), Some(256));
         assert_eq!(LayerUpload::resolve(cache, 1, &words, || unreachable!()), Some(256));

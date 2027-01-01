@@ -4,6 +4,9 @@
 //! the bytes the driver keeps programs in, 512 MiB if nothing is set. It has been seen to crash with that when a program has as many of them as this
 //! game. It is read here once at the start, and written if it is less than [`ENOUGH`]. The driver lets only an administrator write it, so the line in
 //! the log says what to do if it is too little; it stays when this program is gone.
+//!
+//! The separate ReBAR profile request can take effect on a later launch. Its size setting is
+//! a minimum we request, not a guarantee that a particular GPU_UPLOAD allocation will fit.
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -14,6 +17,13 @@ pub(super) const NVIDIA: u32 = 0x10de;
 
 const SETTING: u32 = 0x001a_bc0f;
 const ENOUGH: u32 = 1 << 30;
+// NVIDIA DRS Resizable BAR settings from Nerr / beef-71 ed98906 (GPL-3.0-or-later).
+const RBAR_FEATURE: u32 = 0x000f_00ba;
+const RBAR_OPTIONS: u32 = 0x000f_00bb;
+const RBAR_SIZE_LIMIT: u32 = 0x000f_00ff;
+const RBAR_MIN_SIZE: u64 = 1 << 30;
+const DWORD: u32 = 0;
+const BINARY: u32 = 1;
 /// The profile a program without one gets.
 const PROFILE: &str = "Tequila";
 
@@ -91,6 +101,7 @@ impl<T: Into<String>> From<T> for Refused {
 }
 
 /// The driver's functions, by their numbers.
+#[derive(Clone, Copy)]
 pub(super) struct Driver(unsafe extern "C" fn(u32) -> *const c_void);
 
 impl Driver {
@@ -153,12 +164,84 @@ pub(super) fn busy() -> Option<f32> {
     (answer == 0 && states.parts[0][0] & 1 != 0).then_some(states.parts[0][1] as f32)
 }
 
+/// A binary DRS value starts with its byte count. Leave larger limits and unknown types intact.
+fn rebar_update(id: u32, current: Option<&Setting>) -> Result<Option<Box<Setting>>, Refused> {
+    let mut setting = empty::<Setting>();
+    setting.id = id;
+    match id {
+        RBAR_FEATURE | RBAR_OPTIONS => {
+            if let Some(old) = current {
+                if old.kind != DWORD {
+                    return Err("expected a DWORD".into());
+                }
+                if old.value[0] == 1 {
+                    return Ok(None);
+                }
+            }
+            setting.kind = DWORD;
+            setting.value[0] = 1;
+        }
+        RBAR_SIZE_LIMIT => {
+            if let Some(old) = current {
+                if old.kind != BINARY || old.value[0] != 8 {
+                    return Err("expected an eight-byte ReBAR limit".into());
+                }
+                let bytes = u64::from(old.value[1]) | (u64::from(old.value[2]) << 32);
+                if bytes >= RBAR_MIN_SIZE {
+                    return Ok(None);
+                }
+            }
+            setting.kind = BINARY;
+            setting.value[..3].copy_from_slice(&[8, RBAR_MIN_SIZE as u32, (RBAR_MIN_SIZE >> 32) as u32]);
+        }
+        _ => return Err("unknown ReBAR setting".into()),
+    }
+    Ok(Some(setting))
+}
+
+/// Only save changes accepted by the driver. A later launch reads the persisted
+/// values again, including any larger limit supplied by the user or the driver.
+fn apply_rebar(mut read: impl FnMut(u32, &mut Setting) -> i32, mut write: impl FnMut(&mut Setting) -> i32, save: impl FnOnce() -> i32) {
+    let mut changed = 0;
+    for id in [RBAR_FEATURE, RBAR_OPTIONS, RBAR_SIZE_LIMIT] {
+        let mut update = || -> Result<bool, Refused> {
+            let mut cur = empty::<Setting>();
+            let current = match read(id, &mut cur) {
+                NO_SUCH_SETTING => None,
+                answer => {
+                    good(answer, "NvAPI_DRS_GetSetting")?;
+                    Some(&*cur)
+                }
+            };
+            let Some(mut value) = rebar_update(id, current)? else { return Ok(false) };
+            good(write(&mut value), "NvAPI_DRS_SetSetting")?;
+            Ok(true)
+        };
+        match update() {
+            Ok(true) => changed += 1,
+            Ok(false) => {}
+            Err(Refused(why, code)) => {
+                let need = if code == ADMINISTRATORS_ONLY { " (administrator required)" } else { "" };
+                tracing::warn!("PC renderer: could not update NVIDIA ReBAR setting {id:#010x}{need}: {why}");
+            }
+        }
+    }
+    if changed != 0 {
+        match good(save(), "NvAPI_DRS_SaveSettings") {
+            Ok(()) => tracing::info!("PC renderer: saved {changed} NVIDIA ReBAR profile changes for the next launch"),
+            Err(Refused(why, code)) => {
+                let need = if code == ADMINISTRATORS_ONLY { " (administrator required)" } else { "" };
+                tracing::warn!("PC renderer: could not save NVIDIA ReBAR profile changes{need}: {why}");
+            }
+        }
+    }
+}
+
 /// Sees to it that this program's profile has [`ENOUGH`], or `exactly` that. The value there was, and the one there is now.
-fn set(exactly: Option<u32>) -> Result<(u32, u32), Refused> {
+fn set(driver: Driver, exactly: Option<u32>) -> Result<(u32, u32), Refused> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut whole = path.to_str().and_then(text).ok_or("the program's path is too long for the driver")?;
     let name = path.file_name().and_then(|n| n.to_str()).and_then(text).ok_or("the program's name is too long for the driver")?;
-    let driver = Driver::load()?;
     // SAFETY: the driver's functions as its header has them; every pointer is to a value of ours that lives through the call.
     unsafe {
         let open: unsafe extern "C" fn(*mut Handle) -> i32 = driver.get(0x0694_d52e)?;
@@ -166,7 +249,12 @@ fn set(exactly: Option<u32>) -> Result<(u32, u32), Refused> {
         let mut all: Handle = std::ptr::null_mut();
         good(open(&mut all), "NvAPI_DRS_CreateSession")?;
         let done = in_session(&driver, all, &mut whole, name, exactly);
-        close(all);
+        if let Err(Refused(why, _)) = good(close(all), "NvAPI_DRS_DestroySession") {
+            tracing::warn!("PC renderer: could not close NVIDIA profile session: {why}");
+        }
+        if exactly.is_none() {
+            super::startup_profiles::begin(driver.0);
+        }
         done
     }
 }
@@ -209,6 +297,9 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
             NO_SUCH_SETTING => 0,
             answer => {
                 good(answer, "NvAPI_DRS_GetSetting")?;
+                if setting.kind != DWORD {
+                    return Err("expected a DWORD for the NVIDIA shader heap size".into());
+                }
                 setting.value[0]
             }
         };
@@ -218,8 +309,14 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
             (setting.id, setting.value[0]) = (SETTING, now);
             good(write(all, profile, &mut *setting), "NvAPI_DRS_SetSetting")?;
         }
+        // Save the original shader-heap request independently. DRS can refuse a protected ReBAR
+        // setting at save time, even when SetSetting succeeded.
         if new || now != before {
             good(save(all), "NvAPI_DRS_SaveSettings")?;
+        }
+        // Explicit shader-heap edits must not also change ReBAR.
+        if exactly.is_none() && super::dlss_inputs::says("LARP_PC_REBAR_PROFILE") {
+            apply_rebar(|id, cur| read(all, profile, id, cur), |value| write(all, profile, value), || save(all));
         }
         Ok((before, now))
     }
@@ -227,16 +324,24 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
 
 /// So much from the next start on, as the player asks.
 pub(super) fn keep_room(mib: u32) -> Result<(), String> {
-    set(Some(mib << 20)).map(|_| ()).map_err(|Refused(why, _)| why)
+    Driver::load().and_then(|driver| set(driver, Some(mib << 20))).map(|_| ()).map_err(|Refused(why, _)| why)
 }
 
 /// Before the device is made: the setting is there from here on. If it cannot be, the game runs all the same, and the log says what to do. (Test
-/// programs leave the driver's settings alone.)
+/// programs leave the driver's settings alone.) The answer may come beside the device ([`super::driver_cache_eh`]). The driver's library is loaded here
+/// all the same, where other programs' changes to it expect that.
 pub(super) fn ask_for_room() {
     if cfg!(test) {
         return;
     }
-    let there = set(None);
+    match Driver::load() {
+        Ok(driver) => super::driver_cache_eh::begin(move || told(set(driver, None))),
+        Err(why) => told(Err(why)),
+    }
+}
+
+/// What came of it, for the log and the menu.
+fn told(there: Result<(u32, u32), Refused>) {
     if let Ok((before, _)) = &there {
         crate::session::room_for_programs(*before);
     }
@@ -259,6 +364,79 @@ pub(super) fn ask_for_room() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebar_is_saved_once_and_subsequent_launches_are_read_only() {
+        let mut saved = std::collections::BTreeMap::new();
+        let mut saves = 0;
+        apply_rebar(
+            |_, _| NO_SUCH_SETTING,
+            |setting| {
+                saved.insert(setting.id, (setting.kind, setting.value));
+                0
+            },
+            || {
+                saves += 1;
+                0
+            },
+        );
+        assert_eq!((saved.len(), saves), (3, 1));
+        assert_eq!(saved[&RBAR_SIZE_LIMIT].1[..3], [8, 1 << 30, 0]);
+        for high in [0, 1] {
+            saved.get_mut(&RBAR_SIZE_LIMIT).unwrap().1[2] = high;
+            apply_rebar(
+                |id, setting| {
+                    (setting.kind, setting.value) = saved[&id];
+                    0
+                },
+                |_| panic!("rewrote a sufficient profile"),
+                || panic!("saved an unchanged profile"),
+            );
+        }
+    }
+
+    #[test]
+    fn refused_or_malformed_rebar_settings_cannot_trigger_an_empty_save() {
+        apply_rebar(
+            |id, setting| match id {
+                RBAR_FEATURE => NO_SUCH_SETTING,
+                RBAR_OPTIONS => ADMINISTRATORS_ONLY,
+                _ => {
+                    setting.kind = BINARY;
+                    setting.value[0] = u32::MAX;
+                    0
+                }
+            },
+            |setting| {
+                assert_eq!(setting.id, RBAR_FEATURE);
+                ADMINISTRATORS_ONLY
+            },
+            || panic!("no setting was accepted"),
+        );
+    }
+
+    #[test]
+    fn rebar_settings_are_typed_idempotent_and_never_lower_a_larger_limit() {
+        for id in [RBAR_FEATURE, RBAR_OPTIONS, RBAR_SIZE_LIMIT] {
+            let mut value = rebar_update(id, None).ok().flatten().unwrap();
+            assert_eq!(value.id, id);
+            assert!(matches!(rebar_update(id, Some(&value)), Ok(None)));
+            if id == RBAR_SIZE_LIMIT {
+                assert_eq!(value.kind, BINARY);
+                assert_eq!(value.value[..3], [8, 0x4000_0000, 0]);
+                value.value[1] = 0;
+                assert!(matches!(rebar_update(id, Some(&value)), Ok(Some(_))));
+                value.value[2] = 1;
+                assert!(matches!(rebar_update(id, Some(&value)), Ok(None)));
+                value.value[0] = 4;
+                assert!(rebar_update(id, Some(&value)).is_err());
+            } else {
+                assert_eq!((value.kind, value.value[0]), (DWORD, 1));
+                value.kind = BINARY;
+                assert!(rebar_update(id, Some(&value)).is_err());
+            }
+        }
+    }
 
     #[test]
     fn the_drivers_structures_say_their_size_and_names_end() {

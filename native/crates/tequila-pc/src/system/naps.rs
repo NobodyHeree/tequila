@@ -41,6 +41,7 @@ struct Settings {
     mixer: bool,
     /// What the timer is set to in the loops of a load.
     load_us: u32,
+    fast_poll: bool,
     hand_over: Option<[OwnedHandle; 2]>,
 }
 
@@ -54,6 +55,7 @@ fn settings() -> &'static Settings {
             short: short(said("LARP_SHORT_SLEEP_HIRES").as_deref()),
             mixer: not_off("LARP_AUDIO_PACER_HIRES"),
             load_us: load_us(said("LARP_LOAD_POLL_US").as_deref()),
+            fast_poll: said("LARP_LOAD_POLL_US").is_none(),
             hand_over: not_off("LARP_LOAD_HAND_OVER").then(two_events).flatten(),
         }
     })
@@ -189,6 +191,14 @@ extern "system" fn sleep(_ms: u32) {
 
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     let (all, place) = (settings(), caller.wrapping_sub(super::base()));
+    if all.short && all.fast_poll && crate::engine::fast_startup::active() && crate::engine::fast_startup::polling(place, ms) {
+        let began = std::time::Instant::now();
+        while began.elapsed().as_micros() < 25 {
+            std::hint::spin_loop();
+        }
+        std::thread::yield_now();
+        return;
+    }
     let ours = if is_the_mixers(place, ms) { all.mixer } else { all.short && is_short(ms) };
     let us = if is_a_loads(place, ms) { all.load_us } else { ms.saturating_mul(1000) };
     let slept = ours
@@ -202,15 +212,33 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     }
 }
 
+/// One of the short waits that Windows would round up. What is ready already needs no timer: a wait of no time takes it (once, as any other wait
+/// would), and only one that found nothing goes on to [`wait_for`]. `None`: a Windows without such timers.
+fn short_wait(what: HANDLE, ms: u32) -> Option<u32> {
+    // SAFETY: the handle the engine gave for a wait of its own.
+    unsafe {
+        let error = GetLastError();
+        let answer = WaitForSingleObject(what, 0);
+        if answer == WAIT_FAILED {
+            return Some(answer);
+        }
+        SetLastError(error);
+        if answer != WAIT_TIMEOUT {
+            return Some(answer);
+        }
+    }
+    wait_for(what, ms * 1000)
+}
+
 extern "system" fn wait(what: HANDLE, ms: u32) -> u32 {
     // SAFETY: as the engine asked.
-    is_short(ms).then(|| wait_for(what, ms * 1000)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObject(what, ms) })
+    is_short(ms).then(|| short_wait(what, ms)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObject(what, ms) })
 }
 
 extern "system" fn wait_ex(what: HANDLE, ms: u32, alertable: i32) -> u32 {
     let ours = alertable == 0 && is_short(ms);
     // SAFETY: as the engine asked.
-    ours.then(|| wait_for(what, ms * 1000)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObjectEx(what, ms, alertable) })
+    ours.then(|| short_wait(what, ms)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObjectEx(what, ms, alertable) })
 }
 
 #[cfg(test)]
@@ -231,6 +259,22 @@ mod tests {
         assert!(is_short(1) && is_short(2) && !is_short(0) && !is_short(3) && !is_short(INFINITE));
         assert_eq!((load_us(None), load_us(Some("?")), load_us(Some("0")), load_us(Some(" 400 ")), load_us(Some("5000"))), (800, 800, 1000, 400, 1000));
         assert!(short(None) && short(Some(" ON ")) && !short(Some("0")) && !short(Some("")));
+    }
+
+    #[test]
+    fn a_wait_for_what_is_ready_takes_exactly_one_signal() {
+        let [event, _other] = two_events().unwrap();
+        let handle = event.as_raw_handle();
+        for (ms, ex) in [(1, None), (2, Some(0)), (1, Some(1)), (1000, None), (1000, Some(0))] {
+            // SAFETY: an event of the test's that resets itself, set before every wait.
+            unsafe {
+                assert_ne!(SetEvent(handle), 0);
+                SetLastError(4567);
+                let result = ex.map_or_else(|| wait(handle, ms), |alertable| wait_ex(handle, ms, alertable));
+                assert_eq!((result, GetLastError()), (WAIT_OBJECT_0, 4567));
+                assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+            }
+        }
     }
 
     #[test]

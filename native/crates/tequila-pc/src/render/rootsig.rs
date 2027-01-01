@@ -11,17 +11,20 @@
 //! * What changes with nearly every draw comes first (words, then constants, then vertex and other raw buffers), what stays for a
 //!   material next (tables of views, samplers), and the shared table, set once, last. Drivers keep the front of a signature closest.
 //!
-//! **What the signature promises the driver.** Everything is volatile (it may change until the list is executed, its data any time),
-//! which is always right, but for two things that hold by how the recorder works: the four shared descriptors are written once and stay,
-//! and the words behind a constant view are written to memory of their own before the list is executed and never after. The promise that
-//! other data stays as it is "while set" would not hold: a table set for one draw is still set when a compute pass or a copy between two
-//! draws writes what it shows, and the recorder does not set it again when it is the same one.
+//! The four shared descriptors stay put and spilled words have an immutable upload. Other data is volatile by default. With
+//! `LARP_PC_ROOTSIG_STATIC_CBV=1` the recorder rebinds root CBVs before writes so their data can be static while set at execute.
+//! SRVs, UAVs and table data remain volatile, including across copies and compute passes.
+use std::cell::RefCell;
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
+
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::fast::Map;
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, SlotIndex, Source, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::{sampler_places, samplers};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -32,6 +35,12 @@ const TABLE_WORDS: u32 = 1;
 const WORDS_SPACE: u32 = 0;
 const ADDRESS_SPACE: u32 = 1;
 const TABLE_SPACE: u32 = 2;
+
+/// Signature creation and every recorder must agree for the lifetime of the process.
+pub(super) fn static_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_ROOTSIG_STATIC_CBV").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// A root signature as D3D12 takes it, and what to set in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +53,112 @@ pub struct Signature {
 /// The root signature for `stages` (their binding data, in the order of the pipeline: compute alone, or the first stage and at most one
 /// pixel program). `inputs`: the vertex program reads vertex buffers. An error for programs whose bindings do not fit, with the reason.
 pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, String> {
-    let mut params = Params::default();
+    build_with_cbvs(stages, inputs, static_cbv())
+}
+
+fn build_with_cbvs(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
+    static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
+    CACHE.build(stages, inputs, static_cbv)
+}
+
+/// A dense, exact key independent of pack addresses. The lengths delimit every variable-size
+/// field, including each stage's part of `words`. Sampler floats are serialized bit for bit.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Key {
+    layout: Vec<u32>,
+    words: Vec<(u32, Source)>,
+}
+
+impl Key {
+    fn set(&mut self, stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) {
+        let layout = &mut self.layout;
+        layout.clear();
+        self.words.clear();
+        layout.extend([static_cbv as u32, inputs as u32]);
+        for &(stage, b) in stages {
+            let Bindings {
+                stage: declared, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, reno4, cbvs,
+                raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries,
+            } = b;
+            layout.extend([stage as u32, *declared as u32, *system as u32, *reno4 as u32, *bundle as u32, words.len() as u32]);
+            self.words.extend_from_slice(words);
+            layout.push(static_samplers.len() as u32);
+            for s in static_samplers {
+                layout.push(s.filter);
+                layout.extend(s.address);
+                layout.extend([s.lod_bias.to_bits(), s.max_anisotropy, s.comparison, s.border, s.min_lod.to_bits(), s.max_lod.to_bits()]);
+            }
+            for slots in [root_cbvs, root_srvs, root_uavs] {
+                layout.push(slots.len() as u32);
+                layout.extend(slots.iter().copied().map(u32::from));
+            }
+            layout.push(cbvs.len() as u32);
+            for c in cbvs {
+                layout.extend([c.register.into(), c.slot.into(), c.entry, c.end]);
+            }
+            layout.push(raw_srvs.len() as u32);
+            for s in raw_srvs {
+                layout.extend([s.register.into(), s.slot.into(), s.entry, s.max_bytes]);
+            }
+            layout.push(structures.len() as u32);
+            for s in structures {
+                layout.extend([s.register.into(), s.slot.into(), s.entry, s.places.into()]);
+            }
+            for views in [srvs, uavs] {
+                layout.push(views.len() as u32);
+                for &(register, v) in views {
+                    layout.extend([u32::from_le_bytes([register, v.shift_index, v.slot, v.shape]), v.entry]);
+                }
+            }
+            layout.push(samplers.len() as u32);
+            for s in samplers {
+                layout.extend([s.register.into(), s.slot.into(), s.first, s.count.into()]);
+            }
+            for entries in [halves, slot_entries] {
+                layout.push(entries.len() as u32);
+                for &(slot, entry) in entries {
+                    layout.extend([slot.into(), entry]);
+                }
+            }
+        }
+    }
+}
+
+type Cell = Arc<OnceLock<Result<Signature, String>>>;
+
+#[derive(Default)]
+struct Cache {
+    signatures: RwLock<Map<Key, Cell>>,
+}
+
+impl Cache {
+    fn build(&self, stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
+        thread_local! {
+            static KEY: RefCell<Key> = RefCell::default();
+        }
+        KEY.with_borrow_mut(|key| {
+            key.set(stages, inputs, static_cbv);
+            let cached = self.signatures.read().unwrap_or_else(PoisonError::into_inner).get(key).cloned();
+            let cell = cached.unwrap_or_else(|| {
+                let mut all = self.signatures.write().unwrap_or_else(PoisonError::into_inner);
+                all.entry(key.clone()).or_default().clone()
+            });
+            // Neither the Win32 call nor waiting for a sibling holds the map lock.
+            let result = cell.get_or_init(|| uncached(stages, inputs, static_cbv));
+            if result.is_err() {
+                // Preserve retries on a transient serializer failure.
+                let mut all = self.signatures.write().unwrap_or_else(PoisonError::into_inner);
+                if all.get(key).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+                    all.remove(key);
+                }
+            }
+            result.clone()
+        })
+    }
+}
+
+fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
+    let mut params = Params { items: Vec::new(), static_cbv };
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
     // One kind of parameter after the other, each for all stages: the order is that of the module's notes.
@@ -91,6 +205,12 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     }
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
+    let reno4 = stages.iter().any(|s| s.1.reno4).then(|| {
+        params.add(D3D12_SHADER_VISIBILITY_ALL, Param::View {
+            kind: D3D12_ROOT_PARAMETER_TYPE_CBV, register: 13, space: 50,
+            flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        })
+    });
     let dwords = params.words();
     if dwords > MOST_WORDS {
         return Err(format!("its bindings take {dwords} words of a root signature, with the constants out of it already"));
@@ -98,9 +218,10 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     let mut slot_entries: Vec<(u8, u32)> = stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect();
     slot_entries.sort_unstable();
     slot_entries.dedup();
+    let slot_index = SlotIndex::new(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_index, system, reno4, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -127,7 +248,7 @@ fn others(b: &Bindings) -> u32 {
     let structures = b.structures.len() + places + usize::from(places != 0);
     let views = b.cbvs.len() + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
     let tables = own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
-    views as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
+    (views as u32 + u32::from(b.reno4)) * VIEW_WORDS + tables as u32 * TABLE_WORDS
 }
 
 fn empty(stage: Stage, b: &Bindings) -> StagePlan {
@@ -144,6 +265,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         srvs: Vec::new(),
         uavs: Vec::new(),
         samplers: Vec::new(),
+        halves_index: SlotIndex::new(&b.halves),
         halves: b.halves.clone(),
     }
 }
@@ -180,13 +302,17 @@ fn flags(stages: &[(Stage, &Bindings)], inputs: bool) -> D3D12_ROOT_SIGNATURE_FL
 }
 
 fn static_samplers(b: &Bindings, seen: D3D12_SHADER_VISIBILITY) -> impl Iterator<Item = D3D12_STATIC_SAMPLER_DESC> + '_ {
+    static_samplers_with(b, seen, samplers::programs_finer())
+}
+
+fn static_samplers_with(b: &Bindings, seen: D3D12_SHADER_VISIBILITY, wide: bool) -> impl Iterator<Item = D3D12_STATIC_SAMPLER_DESC> + '_ {
     b.static_samplers.iter().zip(0..).map(move |(s, register)| D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(s.filter as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
         MipLODBias: s.lod_bias,
-        MaxAnisotropy: s.max_anisotropy,
+        MaxAnisotropy: sampler_places::texels(s, wide),
         ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
         BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
         MinLOD: s.min_lod,
@@ -206,13 +332,15 @@ enum Param {
 }
 
 /// The parameters in the order they are added, and who sees each. Every method that adds one says its number.
-#[derive(Default)]
-struct Params(Vec<(D3D12_SHADER_VISIBILITY, Param)>);
+struct Params {
+    items: Vec<(D3D12_SHADER_VISIBILITY, Param)>,
+    static_cbv: bool,
+}
 
 impl Params {
     fn add(&mut self, seen: D3D12_SHADER_VISIBILITY, param: Param) -> u32 {
-        self.0.push((seen, param));
-        self.0.len() as u32 - 1
+        self.items.push((seen, param));
+        self.items.len() as u32 - 1
     }
 
     fn constants(&mut self, stage: Stage, count: u32) -> u32 {
@@ -227,7 +355,12 @@ impl Params {
 
     /// An address of the engine's data.
     fn view(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, register: u8) -> u32 {
-        self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE })
+        let flags = if self.static_cbv && kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        } else {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        };
+        self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags })
     }
 
     fn root_views(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, slots: &[u8]) -> Vec<RootView> {
@@ -244,7 +377,8 @@ impl Params {
     fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)]) -> Run {
         let first = u32::from(views[0].0);
         let count = u32::from(views[views.len() - 1].0) - first + 1;
-        Run { param: self.table(stage, kind, first, count), count, views: views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect() }
+        let views = views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect();
+        Run::new(self.table(stage, kind, first, count), count, views)
     }
 
     /// The shared table. Its descriptors stay as they are; with that alone a driver may take the view of a buffer for a plain address, and a
@@ -255,7 +389,7 @@ impl Params {
     }
 
     fn words(&self) -> u32 {
-        self.0
+        self.items
             .iter()
             .map(|(_, p)| match p {
                 Param::Constants { count } => *count,
@@ -269,7 +403,7 @@ impl Params {
 fn serialize(params: &Params, samplers: &[D3D12_STATIC_SAMPLER_DESC], flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Result<Vec<u8>, String> {
     // All ranges first: the parameters point at them.
     let ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = params
-        .0
+        .items
         .iter()
         .map(|(_, p)| match *p {
             Param::Table { kind, register, count, space, flags } => {
@@ -279,7 +413,7 @@ fn serialize(params: &Params, samplers: &[D3D12_STATIC_SAMPLER_DESC], flags: D3D
         })
         .collect();
     let described: Vec<D3D12_ROOT_PARAMETER1> = params
-        .0
+        .items
         .iter()
         .zip(&ranges)
         .map(|(&(seen, ref param), range)| {
@@ -327,7 +461,6 @@ pub(crate) mod tests {
     use super::super::bindings::tests::{COMPUTE, Data, MESH, PIXEL, TABLE, VERTEX, full, tracing};
     use super::super::created;
     use super::super::pack::{Pack, tests::real};
-    use super::super::plan::Source;
     use super::*;
 
     /// A parameter as D3D12 reads it back out of the bytes: who sees it, its kind, register, space and size.
@@ -341,6 +474,10 @@ pub(crate) mod tests {
     }
 
     fn read_back(bytes: &[u8]) -> (Vec<Read>, Vec<(i32, u32)>, D3D12_ROOT_SIGNATURE_FLAGS) {
+        read_with_cbvs(bytes, static_cbv())
+    }
+
+    fn read_with_cbvs(bytes: &[u8], static_cbv: bool) -> (Vec<Read>, Vec<(i32, u32)>, D3D12_ROOT_SIGNATURE_FLAGS) {
         let mut reader: Option<ID3D12VersionedRootSignatureDeserializer> = None;
         // SAFETY: the bytes and the reader outlive the description read from them; the unions' members are those the types name.
         unsafe {
@@ -351,7 +488,12 @@ pub(crate) mod tests {
             let samplers = if desc.NumStaticSamplers == 0 { &[][..] } else { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) };
             let read = |p: &D3D12_ROOT_PARAMETER1| {
                 let seen = p.ShaderVisibility.0;
-                let view = |kind| { let d = p.Anonymous.Descriptor; Read { seen, kind, register: d.ShaderRegister, space: d.RegisterSpace, count: 1 } };
+                let view = |kind| {
+                    let d = p.Anonymous.Descriptor;
+                    let fixed = p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && (matches!(d.RegisterSpace, WORDS_SPACE | 50) || static_cbv);
+                    assert_eq!(d.Flags, if fixed { D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE } else { D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE });
+                    Read { seen, kind, register: d.ShaderRegister, space: d.RegisterSpace, count: 1 }
+                };
                 match p.ParameterType {
                     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => { let c = p.Anonymous.Constants; Read { seen, kind: "constants", register: c.ShaderRegister, space: c.RegisterSpace, count: c.Num32BitValues } }
                     D3D12_ROOT_PARAMETER_TYPE_CBV => view("b"),
@@ -360,6 +502,9 @@ pub(crate) mod tests {
                     _ => {
                         assert_eq!(p.Anonymous.DescriptorTable.NumDescriptorRanges, 1);
                         let r = *p.Anonymous.DescriptorTable.pDescriptorRanges;
+                        if r.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+                            assert!(r.Flags.contains(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE));
+                        }
                         let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", _ => "s.." };
                         Read { seen, kind, register: r.BaseShaderRegister, space: r.RegisterSpace, count: r.NumDescriptors }
                     }
@@ -418,6 +563,7 @@ pub(crate) mod tests {
                     let (here, rest) = left.split_at(run.views.len());
                     let first = u32::from(here[0].0);
                     assert_eq!(run.views, here.iter().map(|v| (u32::from(v.0) - first, v.1)).collect::<Vec<_>>());
+                    assert!(here.iter().all(|(_, v)| run.uses_slot(v.slot)));
                     assert_eq!(run.views.last().unwrap().0 + 1, run.count);
                     is(run.param, seen, kind, first, 2, run.count);
                     left = rest;
@@ -434,11 +580,149 @@ pub(crate) mod tests {
         if let Some(param) = made.plan.system {
             is(param, D3D12_SHADER_VISIBILITY_ALL, "t..", 252, 1, 4);
         }
+        assert_eq!(made.plan.reno4.is_some(), stages.iter().any(|s| s.1.reno4));
+        if let Some(param) = made.plan.reno4 {
+            is(param, D3D12_SHADER_VISIBILITY_ALL, "b", 13, 50, 1);
+        }
         assert!(named.iter().all(|&n| n == 1), "each parameter named once: {named:?}");
         assert_eq!(samplers, wanted_samplers);
         let words: u32 = params.iter().map(|p| match p.kind { "constants" => p.count, "b" | "t" | "u" => 2, _ => 1 }).sum();
         assert_eq!(made.plan.dwords, words);
         assert!(words <= MOST_WORDS);
+    }
+
+    #[test]
+    fn reno4_lut_cbv_is_distinct_and_spills_words_when_needed() {
+        let mut data = Data::of(COMPUTE).with_words(64);
+        let plain = data.read().unwrap();
+        let plain_sig = super::build(&[(Stage::Compute, &plain)], false).unwrap();
+        assert!(plain_sig.plan.reno4.is_none());
+        data.flags = 4;
+        let lut = data.read().unwrap();
+        let stages = [(Stage::Compute, &lut)];
+        let marked = super::build(&stages, false).unwrap();
+        assert_ne!(plain_sig.bytes, marked.bytes);
+        assert_eq!(marked.plan.dwords, 4);
+        assert_agrees(&marked, &stages);
+        data.stage = PIXEL;
+        let pixel = data.read().unwrap();
+        let vertex = Data::of(VERTEX).with_words(4).read().unwrap();
+        for stage in [Stage::Pixel, Stage::Quad] {
+            let stages = [(Stage::Vertex, &vertex), (stage, &pixel)];
+            let sig = super::build(&stages, false).unwrap();
+            assert_agrees(&sig, &stages);
+            assert!(sig.plan.reno4.is_some());
+        }
+        data.stage = VERTEX;
+        assert!(data.read().is_err());
+    }
+
+    #[test]
+    fn cached_signatures_match_the_serializer_in_both_cbv_modes() {
+        let cache = Cache::default();
+        let b = full().read().unwrap();
+        let stages = [(Stage::Pixel, &b)];
+        let expected = [false, true].map(|fixed| uncached(&stages, false, fixed).unwrap());
+        assert_ne!(expected[0].bytes, expected[1].bytes);
+        let start = std::sync::Barrier::new(22);
+        std::thread::scope(|s| {
+            for _ in 0..22 {
+                s.spawn(|| {
+                    let owned = b.clone();
+                    start.wait();
+                    for fixed in [false, true, false, true] {
+                        let got = cache.build(&[(Stage::Pixel, &owned)], false, fixed).unwrap();
+                        assert_eq!(got, expected[usize::from(fixed)]);
+                    }
+                });
+            }
+        });
+        let all = cache.signatures.read().unwrap();
+        assert_eq!(all.len(), 2);
+        for fixed in [false, true] {
+            let mut key = Key::default();
+            key.set(&stages, false, fixed);
+            let hit = all[&key].get().unwrap().as_ref().unwrap();
+            assert_eq!(hit, &expected[usize::from(fixed)]);
+            read_with_cbvs(&hit.bytes, fixed);
+        }
+    }
+
+    #[test]
+    fn cached_cbv_modes_make_root_signatures_on_the_device() {
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let b = full().read().unwrap();
+        let stages = [(Stage::Pixel, &b)];
+        for fixed in [false, true] {
+            let first = build_with_cbvs(&stages, false, fixed).unwrap();
+            let hit = build_with_cbvs(&stages, false, fixed).unwrap();
+            assert_eq!(hit, first);
+            // SAFETY: the serialized bytes remain alive for the call.
+            unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &hit.bytes) }.unwrap();
+        }
+        assert_eq!(crate::d3d::tests::complaints(&device), Vec::<String>::new());
+    }
+
+    #[test]
+    fn surfaces_read_through_a_programs_own_sampler_get_16_texels() {
+        let mut data = full();
+        let plain = [0x15, 1, 1, 1, 0, 1, 1, 0, 0, 12f32.to_bits()];
+        let ground = [0x55, 1, 1, 1, 0, 4, 1, 0, 0, 12f32.to_bits()];
+        data.static_samplers = vec![plain, ground];
+        let b = data.read().unwrap();
+        let texels = |wide| static_samplers_with(&b, D3D12_SHADER_VISIBILITY_PIXEL, wide).map(|s| (s.Filter.0, s.MaxAnisotropy, s.MipLODBias, s.ShaderRegister)).collect::<Vec<_>>();
+        assert_eq!(texels(false), [(0x15, 1, 0.0, 0), (0x55, 4, 0.0, 1)]);
+        assert_eq!(texels(true), [(0x15, 1, 0.0, 0), (0x55, 16, 0.0, 1)]);
+        // What D3D12 reads back out of the finished bytes.
+        let made = build(&[(Stage::Pixel, &b)], false).unwrap();
+        let mut reader: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        // SAFETY: the bytes and the reader outlive the description read from them.
+        let read: Vec<_> = unsafe {
+            D3D12CreateVersionedRootSignatureDeserializer(made.bytes.as_ptr().cast(), made.bytes.len(), &<ID3D12VersionedRootSignatureDeserializer as windows::core::Interface>::IID, (&raw mut reader).cast()).unwrap();
+            let reader = reader.unwrap();
+            let desc = &(*reader.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1).unwrap()).Anonymous.Desc_1_1;
+            std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize).iter().map(|s| s.MaxAnisotropy).collect()
+        };
+        assert_eq!(read, [1, if samplers::programs_finer() { 16 } else { 4 }]);
+    }
+
+    #[test]
+    fn binding_key_distinguishes_plan_only_changes_and_sampler_bits() {
+        let cache = Cache::default();
+        let mut b = full().read().unwrap();
+        let build = |stage, b: &Bindings, inputs| cache.build(&[(stage, b)], inputs, false).unwrap();
+        let plain = build(Stage::Pixel, &b, false);
+        assert_ne!(build(Stage::Pixel, &b, true).bytes, plain.bytes);
+        assert_ne!(build(Stage::Quad, &b, false).plan, plain.plan);
+        b.cbvs[0].end += 4;
+        let other = build(Stage::Pixel, &b, false);
+        assert_eq!(other.bytes, plain.bytes);
+        assert_ne!(other.plan, plain.plan);
+        b.static_samplers[0].min_lod = -0.0;
+        assert_eq!(build(Stage::Pixel, &b, false), uncached(&[(Stage::Pixel, &b)], false, false).unwrap());
+        assert_eq!(cache.signatures.read().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn static_cbvs_only_change_engine_cbv_flags() {
+        let mut data = full();
+        data.words.push([63, 0, 0, 0]); // Force a spilled word block too.
+        let b = data.read().unwrap();
+        let stages = [(Stage::Pixel, &b)];
+        let plain = build_with_cbvs(&stages, false, false).unwrap();
+        let fixed = build_with_cbvs(&stages, false, true).unwrap();
+        assert_ne!(plain.bytes, fixed.bytes);
+        assert_eq!(plain.plan, fixed.plan);
+        assert_eq!(read_with_cbvs(&plain.bytes, false), read_with_cbvs(&fixed.bytes, true));
+        let requested = std::env::var("LARP_PC_ROOTSIG_STATIC_CBV").is_ok_and(|v| v.trim() == "1");
+        assert_eq!(build(&stages, false).unwrap(), if requested { fixed } else { plain });
+    }
+
+    /// A pair of adjacent CBVs and an output UAV for the recorder's write/rebind test.
+    pub(crate) fn static_compute() -> Signature {
+        let data = Data { roots: [vec![128, 129], vec![], vec![3]], cbvs: vec![[128, 1, 0], [129, 1, 1]], ..Data::of(COMPUTE) };
+        let b = data.read().unwrap();
+        build_with_cbvs(&[(Stage::Compute, &b)], false, true).unwrap()
     }
 
     #[test]
@@ -704,6 +988,7 @@ pub(crate) mod tests {
             );
             assert!(refused.is_empty());
         }
+        assert_eq!(crate::d3d::tests::complaints(&device), Vec::<String>::new());
         println!("done after {:?}", began.elapsed());
     }
 }

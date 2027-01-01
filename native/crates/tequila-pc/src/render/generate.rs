@@ -154,7 +154,19 @@ pub(super) fn offers() -> (Result<u32, String>, u32) {
 /// DLSS's pictures are made past what the driver offers for the card.
 pub(super) fn unlocked() -> bool {
     let (count, who) = asked();
-    count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), BY_ITSELF.load(Relaxed))
+    // Streamline learns the card's maximum after its first present, later than offered().
+    count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), super::streamline::most(BY_ITSELF.load(Relaxed)))
+}
+
+/// How many pictures to a frame the driver offers for the card by itself.
+pub(super) fn by_itself() -> u32 {
+    BY_ITSELF.load(Relaxed)
+}
+
+/// DLSS's pictures are asked for, and the player's library makes them with Intel's XeSS instead.
+pub(super) fn by_xemfg() -> bool {
+    let (count, who) = asked();
+    count > 0 && who == Generator::Dlss && super::unlock::xemfg_makes()
 }
 
 /// What AMD's library says of its own: the versions there are for this card. (The first answer counts.)
@@ -179,6 +191,40 @@ pub(super) fn give_up(who: Generator, why: String) {
     }
 }
 
+/// What Streamline showed lately where that is not what it was asked for: the one times 16, and the other, both as many times the engine's frames
+/// (0: it shows what it is asked for, or nobody knows).
+static OTHERWISE: AtomicU32 = AtomicU32::new(0);
+
+/// Streamline showed `shown` pictures with `frames` of the engine's, for each of which `asked` were to be made.
+pub(super) fn showed(asked: u32, frames: u32, shown: u32) {
+    let Some(now) = otherwise(asked, frames, shown) else { return };
+    if OTHERWISE.swap(now, Relaxed) != now && now != 0 {
+        let unlocker = super::unlock::loaded();
+        // When the unlocker holds fewer frames than asked, `unlock::held_back()` logs the warning with its settings and log lines once sustained.
+        if unlocker && (now & 15) < (now >> 4) {
+            tracing::info!("frame generation: {}x is asked for, and DLSS shows {}x{}", now >> 4, now & 15, holds(unlocker, now));
+        } else {
+            tracing::warn!("frame generation: {}x is asked for, and DLSS shows {}x{}", now >> 4, now & 15, holds(unlocker, now));
+        }
+    }
+}
+
+fn otherwise(asked: u32, frames: u32, shown: u32) -> Option<u32> {
+    /// A few say nothing new: it begins, the number was another a moment ago, or a menu is open (which may be the one that shows this).
+    const ENOUGH: u32 = 30;
+    let (asked, shows) = (asked + 1, (shown + frames / 2) / frames.max(1));
+    (frames >= ENOUGH).then(|| if shows == asked { 0 } else { asked << 4 | shows.min(15) })
+}
+
+/// Who has the say then, and what a player can do. (From 1.8 on it also holds an RTX 20 or 30 at 2x until the next start, where that began with 2x.)
+fn holds(unlocker: bool, other: u32) -> &'static str {
+    match unlocker {
+        true if other & 15 < other >> 4 => ": the MFG Unlocker holds it there. Choose \"Follow game\" in its own menu, or start the game again",
+        true => ", as the MFG Unlocker's own menu has it",
+        false => "",
+    }
+}
+
 /// None are made while a cutscene plays, if the player wants that.
 static NOT_IN_CUTSCENES: AtomicBool = AtomicBool::new(false);
 
@@ -196,7 +242,11 @@ pub(crate) fn status() -> String {
         Some(why) if who == Generator::Fsr && WHO.load(Relaxed) == 3 => format!(" in the place of XeSS ({why})"),
         _ => String::new(),
     };
+    let other = OTHERWISE.load(Relaxed);
     match wanted {
+        Ok(made) if !own && who == Generator::Dlss && super::streamline::has_window() && other >> 4 == made + 1 => {
+            format!("Frame generation: {}x is asked for, {name} shows {}x{}", made + 1, other & 15, holds(super::unlock::loaded(), other))
+        }
         _ if asked == 0 => "Frame generation is off".into(),
         Ok(0) => "Frame generation rests while a cutscene plays".into(),
         Ok(_) if own => "No frame generation: it needs DLSS, FSR or XeSS as the upscaler".into(),
@@ -378,7 +428,18 @@ pub(super) struct Said {
 pub(super) struct Copies {
     pub(super) depth: ID3D12Resource,
     pub(super) vectors: ID3D12Resource,
-    pub(super) of: [(u64, u32, i32); 2],
+    pub(super) of: [CopyShape; 2],
+}
+
+/// CopyResource requires the same subresources even if the active area
+/// and pixel format did not change when the engine changed targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CopyShape {
+    width: u64,
+    height: u32,
+    format: i32,
+    mips: u16,
+    depth_stencil: bool,
 }
 
 #[cfg(test)]
@@ -398,7 +459,48 @@ pub(super) struct Inputs {
     pub(super) consumed: super::warp::ConsumedInput,
 }
 
-static COPIES: Mutex<Option<Arc<Copies>>> = Mutex::new(None);
+/// Rotating `(depth, vectors)` copy slots, matching `streamline.rs`'s `KEPT = 4`
+/// so in-flight frames never overwrite depth or motion vectors while frame generation
+/// reads an earlier frame's tagged resources.
+const COPIES_RING: usize = 4;
+
+struct Ring<const N: usize, T> {
+    slots: [Option<T>; N],
+    next: usize,
+}
+
+impl<const N: usize, T: Clone> Ring<N, T> {
+    const fn new() -> Self {
+        Self { slots: [const { None }; N], next: 0 }
+    }
+
+    fn take_slot<K: PartialEq>(&mut self, of: &K, key: impl Fn(&T) -> &K) -> (usize, Option<T>, Vec<T>) {
+        let idx = self.next % N;
+        self.next = self.next.wrapping_add(1);
+        let prev = self.slots[idx].take();
+        if let Some(item) = prev.as_ref().filter(|item| key(item) == of) {
+            return (idx, Some(item.clone()), Vec::new());
+        }
+        // Only retire already-filled slots when the shape/format changes, never during cold fill.
+        let mut retired = Vec::new();
+        if prev.as_ref().is_some_and(|item| key(item) != of)
+            || self.slots.iter().any(|s| s.as_ref().is_some_and(|item| key(item) != of))
+        {
+            retired.extend(prev);
+            for s in &mut self.slots {
+                retired.extend(s.take());
+            }
+        }
+        (idx, None, retired)
+    }
+
+    fn drain(&mut self) -> Vec<T> {
+        self.next = 0;
+        self.slots.iter_mut().filter_map(Option::take).collect()
+    }
+}
+
+static COPIES: Mutex<Ring<COPIES_RING, Arc<Copies>>> = Mutex::new(Ring::new());
 /// Copies nobody makes any more, which lists on their way may still use.
 static LEFT: Mutex<Vec<(Instant, Arc<Copies>)>> = Mutex::new(Vec::new());
 
@@ -474,33 +576,51 @@ pub(super) fn plain([width, height]: [u32; 2], format: DXGI_FORMAT, flags: D3D12
 }
 
 fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<Copies>, String> {
-    let of = Copies::are(depth, vectors);
-    let mut now = held(&COPIES);
-    if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
-        return Ok(copies.clone());
+    let of = Copies::are(depth, vectors)?;
+    let (idx, existing, retired) = held(&COPIES).take_slot(&of, |c| &c.of);
+    if !retired.is_empty() {
+        let now = Instant::now();
+        held(&LEFT).extend(retired.into_iter().map(|old| (now, old)));
     }
-    let made = Arc::new(Copies::like(device, depth, vectors)?);
-    tracing::info!("copies of a frame's depth and movement (width, height, format): {of:?}");
-    held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
+    if let Some(copies) = existing {
+        held(&COPIES).slots[idx] = Some(copies.clone());
+        return Ok(copies);
+    }
+    let made = Arc::new(Copies::new(device, of)?);
+    if idx == 0 {
+        tracing::info!("copies of a frame's depth and movement ({COPIES_RING}-slot ring): {of:?}");
+    }
+    let replaced = held(&COPIES).slots[idx].replace(made.clone());
+    if let Some(old) = replaced {
+        held(&LEFT).push((Instant::now(), old));
+    }
     Ok(made)
 }
 
 impl Copies {
-    fn are(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> [(u64, u32, i32); 2] {
+    fn are(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<[CopyShape; 2], String> {
         // SAFETY: plain questions about live textures.
-        [depth, vectors].map(|t| unsafe { t.GetDesc() }).map(|d| (d.Width, d.Height, d.Format.0))
+        let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
+        if descs.iter().any(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1) {
+            return Err("frame inputs must be single-sample 2D textures".into());
+        }
+        Ok(descs.map(|d| CopyShape {
+            width: d.Width, height: d.Height, format: d.Format.0, mips: d.MipLevels,
+            depth_stencil: d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+        }))
     }
 
     /// New ones for two such textures, at home.
     pub(super) fn like(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Copies, String> {
-        // SAFETY: plain questions about live textures.
-        let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
-        let like = |d: &D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC1 {
-            DepthOrArraySize: d.DepthOrArraySize,
-            MipLevels: d.MipLevels,
-            ..plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        Self::new(device, Self::are(depth, vectors)?)
+    }
+
+    fn new(device: &ID3D12Device, of: [CopyShape; 2]) -> Result<Copies, String> {
+        let like = |d: CopyShape| D3D12_RESOURCE_DESC1 {
+            MipLevels: d.mips,
+            ..plain([d.width as u32, d.height], DXGI_FORMAT(d.format), if d.depth_stencil { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_NONE })
         };
-        Ok(Copies { depth: texture(device, &like(&descs[0]))?, vectors: texture(device, &like(&descs[1]))?, of: Copies::are(depth, vectors) })
+        Ok(Copies { depth: texture(device, &like(of[0]))?, vectors: texture(device, &like(of[1]))?, of })
     }
 
     /// Records a copy of these into others like them, both at home before and after.
@@ -521,17 +641,21 @@ impl Copies {
 
 /// Copies the frame's depth, and its movements if they are `wanted`, behind what is in `list`, which is open.
 pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, wanted: bool) -> Result<Arc<Copies>, String> {
+    copy_resources(list, &depth.resource, &vectors.resource, wanted)
+}
+
+pub(super) fn copy_resources(list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, vectors: &ID3D12Resource, wanted: bool) -> Result<Arc<Copies>, String> {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: a plain question.
-    unsafe { depth.resource.GetDevice(&mut device) }.map_err(err("the card of a texture"))?;
-    let copies = copies(&device.ok_or("a texture without a card")?, &depth.resource, &vectors.resource)?;
+    unsafe { depth.GetDevice(&mut device) }.map_err(err("the card of a texture"))?;
+    let copies = copies(&device.ok_or("a texture without a card")?, depth, vectors)?;
     let ours = &[&copies.depth, &copies.vectors][..1 + usize::from(wanted)];
     // SAFETY: an open list; the engine's two textures are at home, where copies read them, and kept with it; ours are kept long enough ([`LEFT`]).
     unsafe {
         turn(list, ours, Lie::Home, Lie::CopiedInto);
-        list.CopyResource(&copies.depth, &depth.resource);
+        list.CopyResource(&copies.depth, depth);
         if wanted {
-            list.CopyResource(&copies.vectors, &vectors.resource);
+            list.CopyResource(&copies.vectors, vectors);
         }
         turn(list, ours, Lie::CopiedInto, Lie::Home);
     }
@@ -541,13 +665,19 @@ pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex
 /// The upscaler's work is in `list`, which is open: the frame's depth and movements are copied behind it. Nothing, if nobody wants them.
 /// [`recorded`] has to follow.
 pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, said: Said) -> Option<Inputs> {
+    copied_with_motion(list, depth, &vectors.resource, said)
+}
+
+/// Use the same finite motion field NGX saw. The sanitize pass has already
+/// returned it to COMMON with COPY_SOURCE access before this copy.
+pub(super) fn copied_with_motion(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &ID3D12Resource, said: Said) -> Option<Inputs> {
     let generates = matches!(wanted(), Ok(1..));
     if !generates && !super::warp::wanted() {
         return None;
     }
     // (Frame Warp turns a picture by its depth alone.)
     let moves = generates || super::neural::asked();
-    let copies = match copy(list, depth, vectors, moves) {
+    let copies = match copy_resources(list, &depth.resource, vectors, moves) {
         Ok(copies) => copies,
         Err(why) => {
             give_up(generator(), why);
@@ -570,9 +700,11 @@ struct Way {
     pending: Vec<(u64, Inputs)>,
     /// Its list went to the card, and no present took it yet.
     ran: Option<Inputs>,
+    /// Another submitted frame was replaced before the window could present it.
+    dropped: bool,
 }
 
-static WAY: Mutex<Way> = Mutex::new(Way { pending: Vec::new(), ran: None });
+static WAY: Mutex<Way> = Mutex::new(Way { pending: Vec::new(), ran: None, dropped: false });
 static ANY: AtomicBool = AtomicBool::new(false);
 
 impl Way {
@@ -587,9 +719,14 @@ impl Way {
     fn ran(&mut self, list: u64) {
         let Some(i) = self.pending.iter().position(|&(of, _)| of == list) else { return };
         let mut inputs = self.pending.remove(i).1;
+        self.dropped = self.ran.is_some();
         // (Nobody showed the one before: that the picture has nothing before it still counts.)
         inputs.said.reset |= self.ran.as_ref().is_some_and(|before| before.said.reset);
         self.ran = Some(inputs);
+    }
+
+    fn take(&mut self) -> (Option<Inputs>, bool) {
+        (self.ran.take(), std::mem::take(&mut self.dropped))
     }
 }
 
@@ -611,27 +748,35 @@ pub(super) fn ran(list: u64) {
 
 /// What the frame that is shown now is made of; none: nothing was made as large as the screen for it (a menu, a film, a load).
 pub(super) fn take() -> Option<Inputs> {
-    held(&WAY).ran.take()
+    take_for_streamline().0
+}
+
+/// Only Streamline needs to restart its warmup when one set of inputs overtakes another.
+pub(super) fn take_for_streamline() -> (Option<Inputs>, bool) {
+    held(&WAY).take()
 }
 
 /// Copies left long ago go. (Once a frame.)
 pub(super) fn sweep() {
-    held(&LEFT).retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    held(&LEFT).retain(|(since, _)| !super::dlss::retired(*since));
 }
 
 /// Nobody wants any more pictures.
 pub(super) fn let_go() {
     let mut way = held(&WAY);
     way.pending.clear();
-    way.ran = None;
+    way.take();
     drop(way);
     copies_go();
 }
 
 /// Nobody wants the copies; who still does has them made anew.
 pub(super) fn copies_go() {
-    let last = held(&COPIES).take();
-    held(&LEFT).extend(last.map(|old| (Instant::now(), old)));
+    let retired = held(&COPIES).drain();
+    if !retired.is_empty() {
+        let now = Instant::now();
+        held(&LEFT).extend(retired.into_iter().map(|old| (now, old)));
+    }
 }
 
 // ---- When each is shown --------------------------------------------------------------------------------------------------------------------
@@ -693,6 +838,8 @@ pub(super) struct Pace {
     late: Duration,
     /// When the engine's own was last shown.
     shown: Option<Instant>,
+    /// The engine's own may still wait when its next frame is here: the first picture has all the time the card needs.
+    pub(super) patient: bool,
 }
 
 impl Pace {
@@ -744,19 +891,32 @@ impl Pace {
         self.first = Some((n, now));
     }
 
-    /// The card has come to `done`: as soon as the first is made, or it is late, the others are put off by so long. False: it has to be asked again.
+    /// The card has come to `done`: as soon as the first is made, the others are put off by so long. False: it has to be asked again.
+    ///
+    /// The engine's own has to be out before its next frame, which leaves a step for that. A card that takes longer (at 4x a quarter of a frame is
+    /// enough) gets the others closer together, in what is left of the frame. Handed over at their old times they would all have waited behind the
+    /// first and come at once with it: 3x and 4x that look like 2x.
     pub(super) fn begins(&mut self, done: u64, now: Instant) -> bool {
         let Some((n, since)) = self.first else { return true };
-        // (The engine's own stays ahead of its next frame.)
-        let step = self.every / (self.waiting.len() as u32 + 1);
-        let most = step.saturating_sub((step / 4).min(Duration::from_millis(1)));
+        // (The engine's own stays ahead of its next frame, unless that waits its turn.)
+        let others = self.waiting.len() as u32;
+        let step = self.every / (others + 1);
+        let spare = (step / 4).min(Duration::from_millis(1));
+        let most = if self.patient { self.every } else { step.saturating_sub(spare) };
         let took = now.saturating_duration_since(since);
-        if done < n && took < most {
+        // (All are handed over before that frame, however late the card is: with V-Sync the screen takes them one after the other.)
+        let last = if self.patient { self.every } else { self.every.saturating_sub(spare * (others + 1)) };
+        if done < n && took < last {
             return false;
         }
         super::frames::first_made(now);
-        self.waiting.iter_mut().for_each(|(at, _)| *at += took.min(most));
-        self.late = (self.late * 3 + took.min(most)) / 4;
+        if took <= most {
+            self.waiting.iter_mut().for_each(|(at, _)| *at += took);
+        } else {
+            let closer = self.every.saturating_sub(spare + took) / others.max(1);
+            self.waiting.iter_mut().zip(1..).for_each(|((at, _), k)| *at = now + closer * k);
+        }
+        self.late = (self.late * 3 + took.min(last)) / 4;
         self.first = None;
         true
     }

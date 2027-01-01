@@ -21,6 +21,20 @@ use super::sizes;
 const DRAWN: u32 = 7;
 const BUFFER: u32 = 1;
 
+// A mod can pass either a resource or a placed address. Do not call at() on
+// an arbitrary key. Track only live CPU-backed handset atlases.
+type Atlas = (usize, u64, [u32; 14]);
+static ATLASES: Mutex<Vec<Atlas>> = Mutex::new(Vec::new());
+
+fn atlas(of: &Of) -> bool {
+    super::files::handset_shape(&of.desc) && of.address != 0 && !super::files::is_handle(of.address)
+}
+
+pub(super) fn handset_atlas(api: usize) -> Option<(u64, [u32; 14])> {
+    ATLASES.lock().unwrap_or_else(PoisonError::into_inner).iter()
+        .find(|a| a.0 == api).map(|&(_, address, desc)| (address, desc))
+}
+
 /// What an object of the engine's is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum What {
@@ -123,6 +137,8 @@ struct Resource {
     open: AtomicU32,
     /// Which one it is of those that have had this place. (Not 0: that is nobody.)
     turn: AtomicU16,
+    /// Only a texture published by the desktop COPY path needs a direct SRV update.
+    desktop_copy: std::sync::atomic::AtomicBool,
     /// Whether anybody has the address, and how ([`Way`]); and the places in the engine's code that asked first, the nearest first.
     asked: AtomicU8,
     by: [AtomicU32; 3],
@@ -181,40 +197,57 @@ impl Resource {
 }
 
 /// Places of objects: those free, the one free longest first, and how many there are in all.
-static PLACES: Mutex<(VecDeque<usize>, usize)> = Mutex::new((VecDeque::new(), 0));
+type Places = Mutex<(VecDeque<usize>, usize)>;
+static PLACES: Places = Mutex::new((VecDeque::new(), 0));
 /// Objects there are.
 static THERE: AtomicUsize = AtomicUsize::new(0);
 /// So many places are made at a time, and as many rest before the first of them is used again.
 const AT_ONCE: usize = 1024;
 
-/// An object for the engine, which has it from here on. `hears` is told of it if it is a texture.
-pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
-    let texture = of.desc[0] != BUFFER;
-    let (address, drawn) = (of.address, of.desc[12] & DRAWN != 0);
-    let place = {
-        let mut p = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+/// The place that has been free for longest.
+fn free_place(places: &Places) -> usize {
+    // (Whoever else makes or lets go of an object need not wait while there is memory made for more.)
+    let mut more: Option<Box<[std::mem::MaybeUninit<Resource>]>> = None;
+    loop {
+        let mut p = places.lock().unwrap_or_else(PoisonError::into_inner);
         let (free, all) = &mut *p;
-        if free.len() < AT_ONCE {
-            let more: Box<[std::mem::MaybeUninit<Resource>]> = Box::new_zeroed_slice(AT_ONCE);
+        if free.len() < AT_ONCE
+            && let Some(more) = more.take()
+        {
             // (For good: see the module.)
             free.extend(Box::leak(more).iter().map(|r| r.as_ptr() as usize));
             *all += AT_ONCE;
         }
-        free.pop_front().expect("there are more than one")
-    };
+        if free.len() >= AT_ONCE
+            && let Some(place) = free.pop_front()
+        {
+            return place;
+        }
+        drop(p);
+        more = Some(Box::new_zeroed_slice(AT_ONCE));
+    }
+}
+
+/// An object for the engine, which has it from here on. `hears` is told of it if it is a texture.
+pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
+    let texture = of.desc[0] != BUFFER;
+    let (address, drawn) = (of.address, of.desc[12] & DRAWN != 0);
+    let place = free_place(&PLACES);
     THERE.fetch_add(1, Relaxed);
     let hears = hears.filter(|_| texture).cloned();
     // SAFETY: a place for one that nobody uses; it was all noughts at first, and the count stays when its object goes.
-    unsafe {
+    let made = unsafe {
         let place = place as *mut Resource;
         let before = (*(&raw const (*place).turn)).load(Relaxed);
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
         let asked = AtomicU8::new(Way::Made as u8);
-        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, asked, by: Default::default(), hears: hears.clone() });
+        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, desktop_copy: Default::default(), asked, by: Default::default(), hears });
+        &*place
+    };
+    if atlas(&made.of) {
+        ATLASES.lock().unwrap_or_else(PoisonError::into_inner).push((place, address, made.of.desc));
     }
-    if let Some(hears) = hears {
-        hears.made(place, address, drawn);
-    }
+    made.tell(|h, object| h.made(object, address, drawn));
     place
 }
 
@@ -228,6 +261,19 @@ fn at<'a>(api: usize) -> Option<&'a Resource> {
 #[inline]
 pub(crate) fn what(api: usize) -> Option<What> {
     at(api).map(Resource::what)
+}
+
+/// Only private, committed allocations have a known non-aliased extent.
+pub(super) fn owned(api: usize, heap: u32) -> Option<What> {
+    let r = at(api)?;
+    (r.of._memory.is_some() && r.of.heap[0] == heap).then(|| r.what())
+}
+
+pub(super) fn publish(api: usize) {
+    if let Some(r) = at(api).filter(|r| r.filled()) {
+        r.tell(|h, object| h.written(object, r.of.address));
+        r.desktop_copy.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Where the memory of the object at `api` begins, for our own functions in the engine's place that only make views of it: the title does not get
@@ -253,6 +299,13 @@ pub(crate) struct Name {
 }
 
 impl Name {
+    /// Resolve once while the resource is live. A recycled object starts unmarked.
+    #[inline]
+    pub(super) fn for_view(api: usize) -> (Name, bool) {
+        let Some(r) = at(api) else { return (Name { object: api, turn: 0 }, false) };
+        (Name { object: api, turn: r.turn.load(Relaxed) }, r.desktop_copy.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// The name of the object that is at `api` now.
     #[inline]
     pub(crate) fn of(api: usize) -> Name {
@@ -282,6 +335,9 @@ extern "system" fn let_go(this: *const Resource) -> u32 {
     let of = unsafe { &*this };
     let left = of.head.references.fetch_sub(1, AcqRel) - 1;
     if left == 0 {
+        if atlas(&of.of) {
+            ATLASES.lock().unwrap_or_else(PoisonError::into_inner).retain(|a| a.0 != this as usize);
+        }
         if of.of.desc[0] != BUFFER {
             of.tell(|h, object| h.gone(object, of.of.address, of.of.desc[12] & DRAWN != 0));
         }
@@ -311,7 +367,7 @@ extern "system" fn opened(this: &Resource, _part: u32, _reads: usize, out: *mut 
 
 /// It has. (Which parts it wrote is not said for textures; when several levels were open, the last one to be closed counts.)
 extern "system" fn closed(this: &Resource, _part: u32, _wrote: usize) {
-    if this.filled() && this.open.fetch_update(AcqRel, Relaxed, |n| Some(n.saturating_sub(1))).is_ok_and(|n| n <= 1) {
+    if this.filled() && this.open.try_update(AcqRel, Relaxed, |n| Some(n.saturating_sub(1))).is_ok_and(|n| n <= 1) {
         this.tell(|h, object| h.written(object, this.of.address));
     }
 }
@@ -346,6 +402,12 @@ pub(super) mod tests {
     use super::super::objects::tests::call;
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    /// Those who count on which place is used next are not at it at once: what one of them keeps, another would wait for in vain.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// An object that nobody hears of.
     pub(in super::super) fn plain(desc: [u32; 14], address: u64) -> usize {
@@ -396,6 +458,7 @@ pub(super) mod tests {
 
     #[test]
     fn an_object_says_what_it_was_made_of_until_it_is_gone() {
+        let _one = one_at_a_time();
         let heard = Arc::new(Heard(Mutex::default(), true));
         let hears: Arc<dyn Hears> = heard.clone();
         let said = || std::mem::take(&mut *heard.0.lock().unwrap());
@@ -439,6 +502,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_name_is_not_that_of_the_next_in_its_place() {
+        let _one = one_at_a_time();
         let o = plain(TEXTURE, 0x7000);
         let name = Name::of(o);
         assert_eq!((name.object, name.what()), (o, Some(What::Texture { desc: TEXTURE, address: 0x7000 })));
@@ -450,9 +514,63 @@ pub(super) mod tests {
         assert_ne!(Name::of(o), name);
     }
 
+    /// Whoever panics with the places in hand takes none of them along.
+    #[test]
+    fn places_are_dealt_out_after_a_panic_with_the_lock() {
+        let places = Places::default();
+        let first = free_place(&places);
+        let panicked = std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                let _held = places.lock().unwrap();
+                panic!("on purpose, with the places locked");
+            });
+            holder.join().is_err()
+        });
+        assert!(panicked && places.is_poisoned());
+        let second = free_place(&places);
+        assert!(first != 0 && second != 0 && first != second);
+        let (free, all) = &*places.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!((free.len(), *all), (2 * AT_ONCE - 2, 2 * AT_ONCE));
+    }
+
+    /// Many threads at once: no place is given out twice, none is used again before as many rest as there should, and each lock that was open is
+    /// closed once.
+    #[test]
+    fn places_and_locks_are_counted_whoever_comes_meanwhile() {
+        let _one = one_at_a_time();
+        // (Places of its own: other tests count on how many are taken of the engine's.)
+        let places = Places::default();
+        let mut each: Vec<usize> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..4).map(|_| s.spawn(|| (0..2 * AT_ONCE).map(|_| free_place(&places)).collect::<Vec<_>>())).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        each.sort_unstable();
+        each.dedup();
+        assert_eq!(each.len(), 8 * AT_ONCE);
+        let (free, all) = places.into_inner().unwrap();
+        assert_eq!(free.len(), AT_ONCE, "as many as are to rest, and none made in vain");
+        assert!(all == 9 * AT_ONCE && free.iter().all(|p| each.binary_search(p).is_err()));
+
+        let heard = Arc::new(Heard::default());
+        let hears: Arc<dyn Hears> = heard.clone();
+        let o = make(Of { desc: TEXTURE, heap: [1; 5], flags: 0, address: 0x1000, _memory: None }, Some(&hears));
+        for _ in 0..64 {
+            call!(o, 0x40, 0 => u32, 0 => usize, std::ptr::null_mut() => *mut u64);
+        }
+        heard.0.lock().unwrap().clear();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..16).for_each(|_| _ = call!(o, 0x48, 0 => u32, 0 => usize)));
+            }
+        });
+        assert_eq!(*heard.0.lock().unwrap(), ["written 0x1000"], "by the last one alone");
+        assert_eq!((at(o).unwrap().open.load(Relaxed), call!(o, 0x10)), (0, 0));
+    }
+
     /// Whether anybody has the address of its memory goes with the object, not with its place, and is known from the first time on.
     #[test]
     fn who_asks_for_the_address_is_known_until_the_object_is_gone() {
+        let _one = one_at_a_time();
         let heard = Arc::new(Heard::default());
         let hears: Arc<dyn Hears> = heard.clone();
         let said = || std::mem::take(&mut *heard.0.lock().unwrap());
@@ -500,6 +618,7 @@ pub(super) mod tests {
 
     #[test]
     fn nothing_is_said_of_what_the_card_writes_and_of_names() {
+        let _one = one_at_a_time();
         let heard = Arc::new(Heard::default());
         let hears: Arc<dyn Hears> = heard.clone();
         let mut target = TEXTURE;

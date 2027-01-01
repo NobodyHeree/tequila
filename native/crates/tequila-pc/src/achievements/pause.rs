@@ -1,5 +1,11 @@
-//! Two entries in the game's pause menu, before its Settings row: "Achievements" opens their page ([`super::page`]), "Darner menu" the settings'.
-//! (Darner's `achievements/pause.rs`, GPL-3.0-or-later.) `LARP_PAUSE_ENTRIES=0`: neither; without achievements only the second.
+//! Entries of ours in the game's pause menu. (Darner's `achievements/pause.rs`, GPL-3.0-or-later.)
+//!
+//! "Exit Game" is the last row of the sidebar and asks the game's own "QUIT GAME?" ([`native_exit`]); it is there unless `LARP_EXIT_GAME=0`.
+//! Before the Settings row, only with `LARP_PAUSE_ENTRIES=1`: "Achievements" opens their page ([`super::page`]), "Darner menu" the settings'.
+//! Without achievements only the second.
+//!
+//! Mods hold some of the same places. Ours go in after theirs and in front of them: what was in a place is called first, so their rows are there
+//! when ours is added behind them.
 //!
 //! Each entry is a copy that the engine's own code makes of the Settings row, with its own memory in place of what it shares with that row and its
 //! text key changed to one of ours; the engine's text lookup, looked at on its way in, answers our two keys. Two callbacks of the page (pointers in
@@ -23,6 +29,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WritePro
 use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+mod native_exit;
+mod quit_text;
 mod trophy;
 
 const O: Ordering = Ordering::SeqCst;
@@ -105,6 +113,7 @@ const RESET_LEAF_CODE: &str = "48 8D 05 D9 C9 63 04 48 8D 15 6A CA 63 04 4C 8D 0
 /// Our text keys (no text of the title's has them).
 const ACH_LABEL: u32 = 0x4D52_4C41;
 const MENU_LABEL: u32 = 0x4452_4E52;
+const EXIT_LABEL: u32 = 0x4558_4954;
 /// How many times a page is looked at before giving up on it.
 const MAX_TRIES: usize = 24;
 
@@ -113,6 +122,7 @@ const MAX_TRIES: usize = 24;
 enum Entry {
     Achievements,
     DarnerMenu,
+    ExitGame,
 }
 
 impl Entry {
@@ -120,12 +130,16 @@ impl Entry {
         match self {
             Entry::Achievements => ACH_LABEL,
             Entry::DarnerMenu => MENU_LABEL,
+            Entry::ExitGame => EXIT_LABEL,
         }
     }
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Which entries were asked for when they went in.
+static PAUSE_ROWS: AtomicBool = AtomicBool::new(false);
+static EXIT_ROW: AtomicBool = AtomicBool::new(false);
 static ORIGINAL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static ORIGINAL_TEXT: AtomicUsize = AtomicUsize::new(0);
 /// The landing page now entered (its object), `0` when none.
@@ -152,14 +166,20 @@ struct Row {
     node: usize,
     text: usize,
     focus: Vec<FocusRef>,
+    /// All button-action behaviours belonging to the row.
+    actions: Vec<usize>,
 }
 
 #[derive(Clone)]
 struct Scene {
     host: usize,
     panel: usize,
+    /// The sidebar's children when it was read.
+    count: usize,
     group: usize,
     rows: Vec<Row>,
+    /// The row that the path and the flags of the focus last both said was selected.
+    agreed: Option<usize>,
 }
 
 fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
@@ -267,8 +287,15 @@ fn class(base: usize, p: usize) -> Option<usize> {
     (in_image(base, entry) && executable(entry)).then(|| vt - base)
 }
 
+/// Whether the code at `at` is as 1.0.2.1 has it, or begins with a jump a mod put there (which is then called through).
+fn code_or_jump(at: usize, pattern: &str) -> bool {
+    code(at, pattern) || (executable(at) && matches!(read::<2>(at), Some([0xE9, _] | [0xFF, 0x25])))
+}
+
 fn helpers_ok(base: usize) -> bool {
-    LOOKUPS.iter().chain(MUTATION.iter()).all(|&(rva, c)| code(base + rva, c))
+    // (A few may be another's; were all of them, nothing would be left that shows which build this is.)
+    LOOKUPS.iter().chain(MUTATION.iter()).all(|&(rva, c)| code_or_jump(base + rva, c))
+        && LOOKUPS.iter().chain(MUTATION.iter()).filter(|&&(rva, c)| code(base + rva, c)).count() >= 7
         && [LIST, BUTTON, TEXT_WIDGET, GROUP, FOCUSABLE]
             .iter()
             .all(|rva| (0..4).all(|i| ptr(base + rva, i * 8).is_some_and(|v| in_image(base, v) && executable(v))))
@@ -279,10 +306,10 @@ fn helpers_ok(base: usize) -> bool {
 /// Every place this module uses has the bytes 1.0.2.1 has.
 fn layout_ok(base: usize, size: usize) -> bool {
     size == SIZE
-        && code(base + TEXT, TEXT_CODE)
+        && code_or_jump(base + TEXT, TEXT_CODE)
         && helpers_ok(base)
         && code(base + RESET_LEAF, RESET_LEAF_CODE)
-        && (0..SLOTS.len()).all(|i| ptr(base + SLOTS[i], 0) == Some(base + TARGETS[i]) && code(base + TARGETS[i], TARGET_CODE[i]))
+        && (0..SLOTS.len()).all(|i| code_or_jump(base + TARGETS[i], TARGET_CODE[i]) && ptr(base + SLOTS[i], 0).is_some_and(executable))
 }
 
 /// Puts `new` in the pointer slot at `at` if it holds `old`.
@@ -303,12 +330,25 @@ fn swap_slot(at: usize, old: usize, new: usize) -> bool {
     }
 }
 
-/// The program was another one where the entries go, as a mod's changes would make it.
-static CHANGED: AtomicBool = AtomicBool::new(false);
+/// The image [`install`] waits for.
+static LATER: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
-/// Whether the entries are missing because of that. (The menu says so.)
-pub(crate) fn changed_by_another() -> bool {
-    CHANGED.load(O)
+/// [`install`] once the title makes its window. A title watcher changes the text lookup as the title begins, and only if it finds the title's own bytes
+/// there; ours then goes in front of it.
+///
+/// # Safety
+/// As [`install`], and the image stays mapped.
+pub(crate) unsafe fn install_later(base: usize, size: usize) {
+    *LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((base, size));
+}
+
+/// The title is about to make a window, on the thread it began on.
+pub(crate) fn window_coming() {
+    let later = LATER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((base, size)) = later {
+        // SAFETY: promised to `install_later`. The title has no window yet, so it asks for no text of the menu's.
+        unsafe { install(base, size) };
+    }
 }
 
 /// Puts ours in place; without it the game's menu stays as it is.
@@ -317,33 +357,58 @@ pub(crate) fn changed_by_another() -> bool {
 /// The program of this build is mapped at `base` and nothing of it runs yet.
 /// `size`: of the game's program as it was; the one that runs has something of ours behind it, which its own head counts too.
 pub(crate) unsafe fn install(base: usize, size: usize) {
-    if !entries_on(std::env::var("LARP_PAUSE_ENTRIES").ok().as_deref(), super::wanted()) {
-        return tracing::info!("pause menu entries: none (LARP_PAUSE_ENTRIES=1 puts them there)");
-    }
     if !layout_ok(base, size) {
-        CHANGED.store(true, O);
         return tracing::warn!("pause menu entries: none: the program is another one here, as a mod's changes would make it");
     }
     BASE.store(base, O);
-    // SAFETY: the bytes were compared; nothing runs yet.
-    if let Err(e) = unsafe { larp_loader::detour(base + TEXT, &TEXT_DISPLACED, &[], text_lookup as TextFn as usize, &ORIGINAL_TEXT) } {
+    PAUSE_ROWS.store(asked(), O);
+    EXIT_ROW.store(exit_wanted(), O);
+    // SAFETY: the bytes were compared; nothing of the title runs yet.
+    if let Err(e) = unsafe { hook_text(base + TEXT) } {
         return tracing::warn!("pause menu entries: none: the text lookup: {e}");
     }
     let hooks = [enter as Callback as usize, exit as Callback as usize];
+    let mut theirs = [0; 2];
     for i in 0..SLOTS.len() {
-        ORIGINAL[i].store(base + TARGETS[i], O);
+        theirs[i] = ptr(base + SLOTS[i], 0).unwrap_or(0);
+        ORIGINAL[i].store(theirs[i], O);
     }
     for i in 0..SLOTS.len() {
-        if !swap_slot(base + SLOTS[i], base + TARGETS[i], hooks[i]) {
+        if !swap_slot(base + SLOTS[i], theirs[i], hooks[i]) {
             for j in (0..i).rev() {
-                swap_slot(base + SLOTS[j], hooks[j], base + TARGETS[j]);
+                swap_slot(base + SLOTS[j], hooks[j], theirs[j]);
             }
-            // (The lookup stays ours: it only answers two keys nobody asks for.)
+            // (The lookup stays ours: it only answers keys nobody asks for.)
             return tracing::warn!("pause menu entries: none: the page's callback {i}");
         }
     }
     ENABLED.store(true, O);
-    tracing::info!("pause menu entries: ready");
+    if EXIT_ROW.load(O) {
+        // SAFETY: by contract.
+        unsafe { native_exit::install(base) };
+    }
+    let chained = (0..SLOTS.len()).filter(|&i| theirs[i] != base + TARGETS[i]).count();
+    tracing::info!(chained, "pause menu entries: ready");
+}
+
+/// Puts [`text_lookup`] in place of the title's, or in front of a mod's that is there already.
+///
+/// # Safety
+/// `at` is the start of the text lookup, and no thread is running it.
+unsafe fn hook_text(at: usize) -> Result<(), String> {
+    let hook = text_lookup as TextFn as usize;
+    let entry = read::<5>(at).ok_or("unreadable")?;
+    if entry[0] != 0xE9 {
+        // SAFETY: by contract; `detour` compares the bytes itself.
+        return unsafe { larp_loader::detour(at, &TEXT_DISPLACED, &[], hook, &ORIGINAL_TEXT) }.map_err(|e| e.to_string());
+    }
+    let to = (at + 5).wrapping_add_signed(i32::from_le_bytes([entry[1], entry[2], entry[3], entry[4]]) as isize);
+    if !runs(to) {
+        return Err("another's jump leads nowhere".into());
+    }
+    ORIGINAL_TEXT.store(to, O);
+    // SAFETY: a five-byte jump, compared again before it is written.
+    unsafe { larp_loader::jmp_site(at, &entry, hook) }.map_err(|e| e.to_string())
 }
 
 type Callback = unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> usize;
@@ -366,6 +431,7 @@ unsafe extern "system" fn enter(p: *mut c_void, a: usize, b: usize, c: usize) ->
             if let Ok(mut s) = SCENE.try_lock() {
                 *s = None;
             }
+            native_exit::disarm();
         }
         if read::<1>(page + 0x181).is_some_and(|[ready]| ready != 0) && ENABLED.load(O) {
             // SAFETY: on the title's UI thread, in its page callback.
@@ -381,25 +447,38 @@ unsafe extern "system" fn exit(p: *mut c_void, a: usize, b: usize, c: usize) -> 
         let _ = ACTIVE.compare_exchange(page, 0, O, O);
     }
     // SAFETY: forwarded as called.
-    unsafe { forward(1, p, a, b, c) }
+    let result = unsafe { forward(1, p, a, b, c) };
+    // (The second callback comes when the page is complete, after whatever mods add in the first.)
+    if page != 0 && word(page, 0x188) == Some(LANDING) && ENABLED.load(O) {
+        // SAFETY: on the title's UI thread, in its page callback.
+        unsafe { inspect_page(page) };
+    }
+    result
 }
 
 /// Our two texts in the player's language, with a nought at the end; kept for good.
 fn label_text(label: u32) -> *const c_char {
-    static TEXTS: OnceLock<[CString; 2]> = OnceLock::new();
+    static TEXTS: OnceLock<[CString; 3]> = OnceLock::new();
     let of = |key: &str| CString::new(super::text(key).replace('\0', "")).unwrap_or_default();
-    let texts = TEXTS.get_or_init(|| ["achievements.pause_entry", "achievements.pause_menu_entry"].map(of));
-    texts[usize::from(label != ACH_LABEL)].as_ptr()
+    let texts = TEXTS.get_or_init(|| ["achievements.pause_entry", "achievements.pause_menu_entry", "exit_game.row"].map(of));
+    let which = match label {
+        ACH_LABEL => 0,
+        MENU_LABEL => 1,
+        _ => 2,
+    };
+    texts[which].as_ptr()
 }
 
 unsafe extern "system" fn text_lookup(ctx: *mut c_void, key: u32, flag: u32) -> *const c_char {
-    if key == ACH_LABEL || key == MENU_LABEL {
+    if matches!(key, ACH_LABEL | MENU_LABEL | EXIT_LABEL) {
         return label_text(key);
     }
     // SAFETY: the detour's copy of the title's function.
     let f: TextFn = unsafe { std::mem::transmute(ORIGINAL_TEXT.load(Ordering::Relaxed)) };
     // SAFETY: the title's arguments.
-    unsafe { f(ctx, key, flag) }
+    let original = unsafe { f(ctx, key, flag) };
+    // SAFETY: forwarded result of the title's text lookup.
+    unsafe { quit_text::append(original) }
 }
 
 /// A widget's children (through the title's container cast; UI thread only).
@@ -494,6 +573,55 @@ fn own_focus(base: usize, owner: usize, kind: usize) -> Vec<FocusRef> {
     out
 }
 
+/// All behaviours among `owners` that act when a button is confirmed.
+fn own_actions(base: usize, owners: &[(usize, usize)]) -> Vec<usize> {
+    owners
+        .iter()
+        .flat_map(|&(owner, _)| {
+            let set = ptr(owner, 0x78).filter(|&s| s != 0);
+            let array = set.and_then(|set| ptr(set, 0)).filter(|&a| a != 0);
+            let count = set.and_then(|set| half(set, 8)).filter(|&n| n <= 64).unwrap_or(0);
+            (0..usize::from(count)).filter_map(move |i| ptr(array?, 8 * i)).filter(|&b| b != 0 && ptr(b, 0) == Some(base + native_exit::BUTTON_ACTION))
+        })
+        .collect()
+}
+
+/// The game's own Settings row. A mod's copy of it may keep its text key; the row's id tells the game's apart.
+fn settings_row(rows: &[Row]) -> Option<&Row> {
+    let labelled: Vec<&Row> = rows.iter().filter(|r| r.label == SETTINGS_LABEL).collect();
+    if let [only] = labelled[..] {
+        return Some(only);
+    }
+    let mut own = labelled.into_iter().filter(|r| word(r.node, 0x134) == Some(SETTINGS_ID));
+    own.next().filter(|_| own.next().is_none())
+}
+
+/// Which entries go in, in the order they are added.
+fn wanted_labels(pause_rows: bool, achievements: bool, exit: bool) -> Vec<u32> {
+    let mut wanted = Vec::new();
+    if pause_rows {
+        // (Without achievements only the second.)
+        if achievements {
+            wanted.push(ACH_LABEL);
+        }
+        wanted.push(MENU_LABEL);
+    }
+    if exit {
+        wanted.push(EXIT_LABEL);
+    }
+    wanted
+}
+
+/// Where in a sidebar of `count` rows an entry goes: Exit Game last, behind every mod's row; the others before Settings.
+fn place(label: u32, settings: usize, count: usize) -> usize {
+    if label == EXIT_LABEL { count } else { settings }
+}
+
+/// Whether the page is still as it was read.
+fn unchanged(base: usize, scene: &Scene) -> bool {
+    word(scene.panel, 0x16C).map(|n| n as usize) == Some(scene.count) && scene.rows.iter().all(|r| row_is_live(base, scene, r))
+}
+
 /// The landing page's sidebar rows and focus group.
 unsafe fn scan(base: usize, host: usize) -> Result<Scene, &'static str> {
     if !helpers_ok(base) {
@@ -518,6 +646,7 @@ unsafe fn scan(base: usize, host: usize) -> Result<Scene, &'static str> {
     let panel = unsafe { locate_panel(base, view) }.ok_or("no sidebar")?;
     // SAFETY: forwarded.
     let children = unsafe { kids(base, panel) }.ok_or("sidebar unreadable")?;
+    let count = children.len();
     let mut rows = Vec::new();
     for (index, node) in children.into_iter().enumerate() {
         if class(base, node) != Some(BUTTON) {
@@ -526,15 +655,16 @@ unsafe fn scan(base: usize, host: usize) -> Result<Scene, &'static str> {
         // SAFETY: forwarded.
         let sub = unsafe { walk(base, node, 128, 8) }.ok_or("row tree incomplete")?;
         let labels: Vec<u32> = sub.iter().filter_map(|&(p, c)| (c == TEXT_WIDGET).then(|| word(p, 0x198)).flatten()).collect();
-        let label = [ACH_LABEL, MENU_LABEL, SETTINGS_LABEL]
+        let label = [ACH_LABEL, MENU_LABEL, EXIT_LABEL, SETTINGS_LABEL]
             .into_iter()
             .find(|l| labels.contains(l))
             .unwrap_or_else(|| labels.first().copied().unwrap_or(0));
         let text = sub.iter().find(|&&(p, c)| c == TEXT_WIDGET && word(p, 0x198) == Some(label)).map_or(0, |&(p, _)| p);
         let focus = sub.iter().flat_map(|&(owner, kind)| own_focus(base, owner, kind)).collect();
-        rows.push(Row { index, label, node, text, focus });
+        let actions = own_actions(base, &sub);
+        rows.push(Row { index, label, node, text, focus, actions });
     }
-    if rows.iter().filter(|r| r.label == SETTINGS_LABEL).count() != 1 {
+    if settings_row(&rows).is_none() {
         return Err("Settings row missing or twice");
     }
     let set = ptr(panel, 0x78).ok_or("no behaviour set")?;
@@ -547,13 +677,14 @@ unsafe fn scan(base: usize, host: usize) -> Result<Scene, &'static str> {
     if groups.len() != 1 {
         return Err("focus group missing or twice");
     }
-    Ok(Scene { host, panel, group: groups[0], rows })
+    Ok(Scene { host, panel, count, group: groups[0], rows, agreed: None })
 }
 
 unsafe fn inspect_page(host: usize) {
     let base = BASE.load(O);
     let Ok(mut current) = SCENE.try_lock() else { return };
-    if current.as_ref().is_some_and(|s| s.host == host) {
+    // (Read again if a row came or went since, as a mod's late one does.)
+    if current.as_ref().is_some_and(|s| s.host == host && unchanged(base, s)) {
         return;
     }
     let attempt = TRIES.fetch_add(1, O);
@@ -567,13 +698,12 @@ unsafe fn inspect_page(host: usize) {
         Err(why) => {
             if attempt + 1 == MAX_TRIES {
                 tracing::info!(why, "pause menu entries: page not readable");
+                native_exit::give_up();
             }
             return;
         }
     };
-    // (Without achievements only the second.)
-    let wanted: &[u32] = if super::kept() { &[ACH_LABEL, MENU_LABEL] } else { &[MENU_LABEL] };
-    for &label in wanted {
+    for label in wanted_labels(PAUSE_ROWS.load(O), super::kept(), EXIT_ROW.load(O)) {
         if scene.rows.iter().any(|r| r.label == label) || CLONE_DISABLED.load(O) {
             continue;
         }
@@ -591,6 +721,7 @@ unsafe fn inspect_page(host: usize) {
     if SAID.fetch_add(1, O) < 4 {
         tracing::info!(rows = scene.rows.len(), ms = began.elapsed().as_secs_f32() * 1000.0, "pause menu entries: page read");
     }
+    native_exit::arm(&scene);
     *current = Some(scene);
 }
 
@@ -601,9 +732,8 @@ fn row_is_live(base: usize, scene: &Scene, r: &Row) -> bool {
         && r.index < count as usize
         && ptr(arr, r.index * 8) == Some(r.node)
         && ptr(r.node, 0) == Some(base + BUTTON)
-        && r.text != 0
-        && ptr(r.text, 0) == Some(base + TEXT_WIDGET)
-        && word(r.text, 0x198) == Some(r.label)
+        // (A mod's row may have no text of the game's.)
+        && (r.text == 0 || ptr(r.text, 0) == Some(base + TEXT_WIDGET) && word(r.text, 0x198) == Some(r.label))
 }
 
 /// A focus behaviour's flags, read twice around to refuse a torn sample.
@@ -847,12 +977,12 @@ fn separate(base: usize, stock: &Tree, copy: &Tree) -> Result<usize, String> {
     Ok(edits.len())
 }
 
-/// Adds one copy of the Settings row, labelled `label`, before the Settings row.
+/// Adds one copy of the Settings row, labelled `label`, at its [`place`].
 unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String> {
     if !helpers_ok(base) {
         return Err("helper code changed".into());
     }
-    let stock = scene.rows.iter().find(|r| r.label == SETTINGS_LABEL).ok_or("no Settings row")?;
+    let stock = settings_row(&scene.rows).ok_or("no Settings row")?;
     if !row_is_live(base, scene, stock) || word(stock.node, 0x134) != Some(SETTINGS_ID) {
         return Err("Settings row not as 1.0.2.1 has it".into());
     }
@@ -901,9 +1031,9 @@ unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String
         if pre.iter().any(|&(p, _)| stock_tree.identities.contains(&p)) {
             return Err("copy shares a widget before init".into());
         }
-        // The Achievements entry shows a trophy, not the gear ([`trophy`]).
-        if label == ACH_LABEL {
-            trophy::retarget(base, &pre, &stock_tree.identities);
+        // Achievements and Exit Game show pictures of their own, not the Settings' ([`trophy`]).
+        if let Some(picture) = trophy::of(label) {
+            trophy::retarget(base, picture, &pre, &stock_tree.identities);
         }
         init(clone);
         let copy_tree = inventory(base, c)?;
@@ -942,7 +1072,7 @@ unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String
         if before != after || count as usize != after.len() || after.contains(&c) || scene.rows.iter().any(|r| !row_is_live(base, scene, r)) {
             return Err("sidebar changed before the insert".into());
         }
-        let slot = stock.index;
+        let slot = place(label, stock.index, count as usize);
         assign(scene.panel as *mut c_void, clone, count);
         let id = word(c, 0x134).ok_or("copy id unreadable")?;
         if id == 0 || scene.rows.iter().any(|r| word(r.node, 0x134) == Some(id)) {
@@ -973,25 +1103,29 @@ unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String
 
 /// The id of the selected sidebar row, from the focus group's path.
 fn selected_id(base: usize, scene: &Scene) -> Option<u32> {
-    if ptr(scene.group, 0) != Some(base + GROUP) {
-        return None;
-    }
-    let path = ptr(scene.group, 0x78)?;
-    if ptr(scene.group, 0x80) != Some(11) {
-        return None;
-    }
-    if PATH_PREFIX.iter().enumerate().any(|(i, v)| word(path, i * 4) != Some(*v)) {
-        return None;
-    }
-    let id = word(path, 40)?;
-    (ptr(scene.group, 0x78) == Some(path) && ptr(scene.group, 0x80) == Some(11)).then_some(id)
+    let path = || (ptr(scene.group, 0) == Some(base + GROUP) && ptr(scene.group, 0x80) == Some(11)).then(|| ptr(scene.group, 0x78)).flatten();
+    let at = path()?;
+    let ids = read::<44>(at)?;
+    let id = |i: usize| u32::from_le_bytes([ids[i * 4], ids[i * 4 + 1], ids[i * 4 + 2], ids[i * 4 + 3]]);
+    (PATH_PREFIX.iter().enumerate().all(|(i, v)| id(i) == *v) && path() == Some(at)).then(|| id(10))
 }
 
-/// The one row whose focus flag is up (`None` for none, more than one, or an unreadable flag).
-fn focused_row(base: usize, scene: &Scene) -> Option<usize> {
-    let mut selected = None;
+/// The one row the focus group's path leads to.
+fn selected_row(base: usize, scene: &Scene) -> Result<usize, &'static str> {
+    let id = selected_id(base, scene).ok_or("selection unreadable")?;
+    let mut rows = scene.rows.iter().filter(|r| word(r.node, 0x134) == Some(id));
+    let row = rows.next().ok_or("selected row not found")?;
+    if rows.next().is_some() {
+        return Err("row id not unique");
+    }
+    Ok(row.index)
+}
+
+/// The rows whose focus flag is up (`None`: a row or a flag is unreadable).
+fn focused_rows(base: usize, scene: &Scene) -> Option<Vec<usize>> {
+    let mut focused = Vec::new();
     for r in &scene.rows {
-        if !row_is_live(base, scene, r) || r.focus.is_empty() {
+        if !row_is_live(base, scene, r) {
             return None;
         }
         let mut up = false;
@@ -999,13 +1133,34 @@ fn focused_row(base: usize, scene: &Scene) -> Option<usize> {
             up |= sample_flag(base, f)?[0] != 0;
         }
         if up {
-            if selected.is_some() {
-                return None;
-            }
-            selected = Some(r.index);
+            focused.push(r.index);
         }
     }
-    selected
+    Some(focused)
+}
+
+/// Remembers the selection while the path and the flags say the same. Every frame, so that a press in the middle of a move
+/// can tell where it goes; the flags are only read when the path is another one than before.
+fn note_selection(base: usize, scene: &mut Scene) {
+    if let Ok(path) = selected_row(base, scene)
+        && scene.agreed != Some(path)
+        && focused_rows(base, scene).is_some_and(|up| up == [path])
+    {
+        scene.agreed = Some(path);
+    }
+}
+
+/// The row a press goes to. The path and the flags follow a move one after the other: when they differ, the one that no longer says what both said last
+/// (`agreed`) is the newer. `None` if they do not tell, as when the focus has left the sidebar.
+fn chosen(agreed: Option<usize>, path: usize, up: &[usize]) -> Option<usize> {
+    if up == [path] {
+        return Some(path);
+    }
+    if agreed? != path {
+        return Some(path);
+    }
+    let mut others = up.iter().copied().filter(|&row| row != path);
+    others.next().filter(|_| others.next().is_none())
 }
 
 /// Whether the landing page's list still holds its focus group, once (the page
@@ -1035,30 +1190,29 @@ fn selected_entry() -> Result<Entry, &'static str> {
     if !ENABLED.load(O) {
         return Err("entries off");
     }
-    let base = BASE.load(O);
-    let scene = SCENE.try_lock().map_err(|_| "page busy")?.as_ref().ok_or("no page read")?.clone();
+    let scene = SCENE.try_lock().map_err(|_| "page busy")?;
+    entry_in(BASE.load(O), scene.as_ref().ok_or("no page read")?)
+}
+
+fn entry_in(base: usize, scene: &Scene) -> Result<Entry, &'static str> {
     if word(scene.host, 0x188) != Some(LANDING) {
         return Err("not the landing page");
     }
-    if !group_still_owned(base, &scene) {
+    if !group_still_owned(base, scene) {
         return Err("page gone");
     }
-    let id = selected_id(base, &scene).ok_or("selection unreadable")?;
-    let row = scene.rows.iter().find(|r| word(r.node, 0x134) == Some(id)).ok_or("selected row not found")?;
-    let entry = [Entry::Achievements, Entry::DarnerMenu].into_iter().find(|e| e.label() == row.label).ok_or("not our row")?;
-    if scene.rows.iter().filter(|r| word(r.node, 0x134) == Some(id)).count() != 1 {
-        return Err("row id not unique");
+    // (Read again if it moved meanwhile.)
+    for _ in 0..4 {
+        let path = selected_row(base, scene)?;
+        let up = focused_rows(base, scene).ok_or("focus unreadable")?;
+        if selected_row(base, scene) != Ok(path) {
+            continue;
+        }
+        let index = chosen(scene.agreed, path, &up).ok_or("focus differs")?;
+        let row = scene.rows.iter().find(|r| r.index == index).ok_or("selected row not found")?;
+        return [Entry::Achievements, Entry::DarnerMenu, Entry::ExitGame].into_iter().find(|e| e.label() == row.label).ok_or("not our row");
     }
-    if !row_is_live(base, &scene, row) {
-        return Err("row not live");
-    }
-    if focused_row(base, &scene) != Some(row.index) {
-        return Err("focus differs");
-    }
-    if selected_id(base, &scene) != Some(id) {
-        return Err("selection moved");
-    }
-    Ok(entry)
+    Err("selection moved")
 }
 
 /// The entry that is chosen, for a press that confirms.
@@ -1109,36 +1263,71 @@ struct First {
     resume: Option<Resume>,
 }
 
-/// A frame's input before the game has it ([`tequila_input::Host::first_look`]): a press that confirms one of our entries is ours.
-pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
-    static FIRST: Mutex<First> = Mutex::new(First { confirmed: false, resume: None });
-    let mut first = FIRST.lock().unwrap_or_else(PoisonError::into_inner);
-    let new = confirms && !std::mem::replace(&mut first.confirmed, confirms);
-    if let Some(step) = first.resume {
-        let (look, next) = step.step(held, Instant::now());
-        first.resume = next;
-        if next.is_none() {
-            crate::panels::open_menu();
+impl First {
+    const NEW: Self = Self { confirmed: false, resume: None };
+
+    /// What the frame at `now` gets, and what opens in it. `entry` is the one of ours that is selected, asked for only when a press begins.
+    fn step(&mut self, confirms: bool, held: bool, now: Instant, entry: impl FnOnce() -> Option<Entry>) -> (Look, Option<Entry>) {
+        // (In every frame: one without a press is what the next press begins after.)
+        let before = std::mem::replace(&mut self.confirmed, confirms);
+        let new = confirms && !before;
+        if let Some(step) = self.resume {
+            let (look, next) = step.step(held, now);
+            self.resume = next;
+            if next.is_none() {
+                return (look, Some(Entry::DarnerMenu));
+            }
+            // The game is leaving its menu, and ours can still be selected there.
+            let ours = look == Look::Games && new && entry().is_some();
+            return (if ours { Look::Ours } else { look }, None);
         }
-        return look;
+        match if new { entry() } else { None } {
+            Some(now @ (Entry::Achievements | Entry::ExitGame)) => (Look::Ours, Some(now)),
+            Some(Entry::DarnerMenu) => {
+                self.resume = Some(Resume::LetGo);
+                (Look::Ours, None)
+            }
+            None => (Look::Games, None),
+        }
     }
-    if !new || !ENABLED.load(Ordering::Relaxed) || crate::panels::open() {
-        return Look::Games;
-    }
-    match confirm() {
-        Some(Entry::Achievements) => super::page::open(),
-        Some(Entry::DarnerMenu) => first.resume = Some(Resume::LetGo),
-        None => return Look::Games,
-    }
-    Look::Ours
 }
 
-/// Whether there are entries: where the achievements are kept, for Tequila has none in the game's menu by itself. `LARP_PAUSE_ENTRIES` says otherwise.
-fn entries_on(value: Option<&str>, achievements: bool) -> bool {
-    match value.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(value) => !matches!(value, "0" | "off" | "false"),
-        None => achievements,
+/// A frame's input before the game has it ([`tequila_input::Host::first_look`]): a press that confirms one of our entries is ours.
+pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
+    static FIRST: Mutex<First> = Mutex::new(First::NEW);
+    let mut first = FIRST.lock().unwrap_or_else(PoisonError::into_inner);
+    let ready = ENABLED.load(Ordering::Relaxed) && !crate::panels::open();
+    if ready
+        && let Ok(mut scene) = SCENE.try_lock()
+        && let Some(scene) = scene.as_mut()
+    {
+        note_selection(BASE.load(O), scene);
     }
+    // (A press on Exit Game is the game's where its own button asks.)
+    let ours = || confirm().filter(|&entry| entry != Entry::ExitGame || !native_exit::takes_the_press());
+    let (look, opens) = first.step(confirms, held, Instant::now(), || if ready { ours() } else { None });
+    match opens {
+        Some(Entry::Achievements) => super::page::open(),
+        Some(Entry::DarnerMenu) => crate::panels::open_menu(),
+        // (Only asks; the player's answer ends the game, or does not.)
+        Some(Entry::ExitGame) => crate::panels::leave::open(),
+        None => {}
+    }
+    look
+}
+
+/// Whether "Exit Game" is wanted: unless `LARP_EXIT_GAME=0` or `NativeQuit.asi` is installed.
+pub(crate) fn exit_wanted() -> bool {
+    crate::engine::exit_game::wanted()
+}
+
+/// Whether the entries before Settings were asked for with `LARP_PAUSE_ENTRIES`.
+pub(crate) fn asked() -> bool {
+    entries_on(std::env::var("LARP_PAUSE_ENTRIES").ok().as_deref())
+}
+
+fn entries_on(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
 #[cfg(test)]
@@ -1146,11 +1335,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pause_menu_entries_are_on_unless_switched_off() {
-        assert!(entries_on(None, true) && !entries_on(None, false) && !entries_on(Some(""), false));
-        assert!(entries_on(Some("1"), false));
-        assert!(!entries_on(Some(" 0 "), true));
-        assert!(!entries_on(Some("off"), true));
+    fn the_pause_menu_is_the_games_own_unless_asked_otherwise() {
+        assert_eq!([None, Some(""), Some(" 0 "), Some("off"), Some("false"), Some("2")].map(entries_on), [false; 6]);
+        assert_eq!([Some("1"), Some(" ON "), Some("true")].map(entries_on), [true; 3]);
     }
 
     #[test]
@@ -1179,4 +1366,268 @@ mod tests {
         assert_eq!(next.unwrap().step(false, at(520)), (Look::Games, None));
     }
 
+    const PLAY: usize = 0;
+    const TROPHY: usize = 1;
+    const TEQUILA: usize = 2;
+    const SETTINGS: usize = 3;
+
+    #[test]
+    fn every_press_is_looked_at_and_not_only_the_first() {
+        let now = Instant::now();
+        let mut first = First::NEW;
+        for _ in 0..3 {
+            // Presses of the game's come before ours: on its start screen, on its own rows.
+            assert_eq!(first.step(true, true, now, || None), (Look::Games, None));
+            assert_eq!(first.step(true, true, now, || unreachable!()), (Look::Games, None), "held on");
+            assert_eq!(first.step(false, false, now, || unreachable!()), (Look::Games, None));
+            assert_eq!(first.step(true, true, now, || Some(Entry::Achievements)), (Look::Ours, Some(Entry::Achievements)));
+            assert_eq!(first.step(false, false, now, || unreachable!()), (Look::Games, None));
+        }
+    }
+
+    #[test]
+    fn the_tequila_menu_opens_every_time_and_no_press_gets_past_it() {
+        let begin = Instant::now();
+        let mut first = First::NEW;
+        for round in 0..2 {
+            let at = |ms: u64| begin + Duration::from_millis(round * 10_000 + ms);
+            assert_eq!(first.step(true, true, at(0), || Some(Entry::DarnerMenu)), (Look::Ours, None));
+            assert_eq!(first.step(false, true, at(16), || unreachable!()), (Look::Ours, None));
+            assert_eq!(first.step(false, false, at(32), || unreachable!()), (Look::Menu, None));
+            assert_eq!(first.step(false, false, at(160), || unreachable!()), (Look::Games, None));
+            // Pressed again while the game leaves its menu.
+            assert_eq!(first.step(true, true, at(176), || Some(Entry::DarnerMenu)), (Look::Ours, None));
+            assert_eq!(first.step(false, false, at(192), || unreachable!()), (Look::Games, None));
+            assert_eq!(first.step(true, true, at(208), || None), (Look::Games, None));
+            assert_eq!(first.step(false, false, at(600), || unreachable!()), (Look::Games, Some(Entry::DarnerMenu)));
+        }
+    }
+
+    #[test]
+    fn a_press_in_the_middle_of_a_move_goes_where_the_move_goes() {
+        for (from, to) in [(SETTINGS, TROPHY), (TROPHY, SETTINGS), (TEQUILA, SETTINGS), (PLAY, TEQUILA)] {
+            assert_eq!(chosen(Some(from), to, &[to]), Some(to));
+            assert_eq!(chosen(None, to, &[to]), Some(to));
+            // The path is ahead of the flags, or the flags of the path.
+            assert_eq!(chosen(Some(from), to, &[from]), Some(to));
+            assert_eq!(chosen(Some(from), to, &[]), Some(to));
+            assert_eq!(chosen(Some(from), to, &[from, to]), Some(to));
+            assert_eq!(chosen(Some(from), from, &[to]), Some(to));
+            assert_eq!(chosen(Some(from), from, &[from, to]), Some(to));
+            // The focus is elsewhere, or nothing tells which is the newer.
+            assert_eq!(chosen(Some(to), to, &[]), None);
+            assert_eq!(chosen(None, to, &[from]), None);
+        }
+    }
+
+    /// A pause menu in memory of ours, as far as a press looks at it.
+    struct Page {
+        /// Where the program would be; nothing is read there.
+        base: usize,
+        scene: Scene,
+        blocks: Vec<*mut [u64; 64]>,
+        path: usize,
+        flags: Vec<usize>,
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            // SAFETY: each is from `Box::into_raw`, and freed once.
+            self.blocks.iter().for_each(|&block| drop(unsafe { Box::from_raw(block) }));
+        }
+    }
+
+    fn put<T>(at: usize, offset: usize, value: T) {
+        // SAFETY: within a block of a `Page`, which nothing else refers to.
+        unsafe { ((at + offset) as *mut T).write_unaligned(value) }
+    }
+
+    impl Page {
+        fn new() -> Self {
+            let base = 0x1_4000_0000;
+            let mut blocks = Vec::new();
+            let mut block = || {
+                let block = Box::into_raw(Box::new([0u64; 64]));
+                blocks.push(block);
+                block as usize
+            };
+            let [host, panel, group, set, groups, path, children] = std::array::from_fn(|_| block());
+            put(host, 0x188, LANDING);
+            put(panel, 0, base + LIST);
+            put(panel, 0x134, PANEL_ID);
+            put(panel, 0x78, set);
+            put(panel, 0x16C, 4u32);
+            put(panel, 0x170, children);
+            put(set, 0, groups);
+            put(set, 8, 1u16);
+            put(groups, 0, group);
+            put(group, 0, base + GROUP);
+            put(group, 0x78, path);
+            put(group, 0x80, 11usize);
+            PATH_PREFIX.iter().enumerate().for_each(|(i, &id)| put(path, i * 4, id));
+            let mut flags = Vec::new();
+            let mut rows = Vec::new();
+            for (index, label) in [0x1234, ACH_LABEL, MENU_LABEL, SETTINGS_LABEL].into_iter().enumerate() {
+                let [node, text, set, array, behaviour] = std::array::from_fn(|_| block());
+                put(children, index * 8, node);
+                put(node, 0, base + BUTTON);
+                put(node, 0x78, set);
+                put(node, 0x134, 100 + index as u32);
+                put(text, 0, base + TEXT_WIDGET);
+                put(text, 0x198, label);
+                put(set, 0, array);
+                put(set, 8, 1u16);
+                put(array, 0, behaviour);
+                put(behaviour, 0, base + FOCUSABLE);
+                flags.push(behaviour + 0x40);
+                rows.push(Row { index, label, node, text, focus: vec![FocusRef { owner: node, owner_kind: BUTTON, set, index: 0, behaviour }], actions: Vec::new() });
+            }
+            Self { base, scene: Scene { host, panel, count: 4, group, rows, agreed: None }, blocks, path, flags }
+        }
+
+        fn path(&self, row: usize) {
+            put(self.path, 40, 100 + row as u32);
+        }
+
+        fn flag(&self, row: usize) {
+            self.flags.iter().enumerate().for_each(|(i, &at)| put(at, 0, u8::from(i == row)));
+        }
+
+        /// The frame begins, and a press with it.
+        fn press(&mut self) -> Result<Entry, &'static str> {
+            note_selection(self.base, &mut self.scene);
+            entry_in(self.base, &self.scene)
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_page_is_ours_on_our_rows_and_the_games_on_settings() {
+        let says = [(PLAY, Err("not our row")), (TROPHY, Ok(Entry::Achievements)), (TEQUILA, Ok(Entry::DarnerMenu)), (SETTINGS, Err("not our row"))];
+        for path_first in [true, false] {
+            for (from, at_from) in says {
+                for (to, at_to) in says.into_iter().filter(|&(to, _)| to != from) {
+                    let mut page = Page::new();
+                    page.path(from);
+                    page.flag(from);
+                    assert_eq!(page.press(), at_from);
+                    if path_first { page.path(to) } else { page.flag(to) }
+                    assert_eq!(page.press(), at_to, "{from} to {to}, the path first: {path_first}");
+                    if path_first { page.flag(to) } else { page.path(to) }
+                    assert_eq!(page.press(), at_to);
+                    assert_eq!(page.scene.agreed, Some(to));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_beside_the_sidebar_or_on_another_page_is_the_games() {
+        let mut page = Page::new();
+        page.path(TROPHY);
+        page.flag(TROPHY);
+        assert_eq!(page.press(), Ok(Entry::Achievements));
+        page.flag(usize::MAX);
+        assert_eq!(page.press(), Err("focus differs"));
+        page.flag(TROPHY);
+        put(page.scene.group, 0x80, 10usize);
+        assert_eq!(page.press(), Err("selection unreadable"));
+        put(page.scene.host, 0x188, 0u32);
+        assert_eq!(page.press(), Err("not the landing page"));
+    }
+
+    #[test]
+    fn a_rows_actions_are_the_behaviours_that_do_something() {
+        let base = 0x10_0000;
+        let (acts, acts2, focus) = ([(base + native_exit::BUTTON_ACTION) as u64], [(base + native_exit::BUTTON_ACTION) as u64], [(base + FOCUSABLE) as u64]);
+        let (acts, acts2, focus) = (acts.as_ptr() as usize, acts2.as_ptr() as usize, focus.as_ptr() as usize);
+        let of = |behaviours: &[usize]| {
+            let set = [behaviours.as_ptr() as usize, behaviours.len()];
+            let mut node = [0usize; 16];
+            node[0x78 / 8] = set.as_ptr() as usize;
+            own_actions(base, &[(node.as_ptr() as usize, BUTTON)])
+        };
+        assert_eq!(of(&[focus, acts]), vec![acts]);
+        assert_eq!(of(&[focus]), Vec::<usize>::new());
+        assert_eq!(of(&[acts, acts2]), vec![acts, acts2]);
+    }
+
+    #[test]
+    fn exit_game_is_there_unless_switched_off() {
+        let exit_on = |v| crate::engine::exit_game::exit_wanted_for(v, false);
+        assert_eq!([Some("0"), Some("0 "), Some(" OFF"), Some("false")].map(exit_on), [false; 4]);
+        assert_eq!([None, Some(""), Some("1"), Some("on")].map(exit_on), [true; 4]);
+        assert!(!crate::engine::exit_game::exit_wanted_for(None, true));
+        assert!(crate::engine::exit_game::exit_wanted_for(Some("1"), true));
+        assert!(wanted_labels(false, true, false).is_empty());
+    }
+
+    #[test]
+    fn exit_game_is_the_last_row_behind_every_mods() {
+        assert_eq!(wanted_labels(false, true, true), [EXIT_LABEL]);
+        assert_eq!(wanted_labels(true, true, true), [ACH_LABEL, MENU_LABEL, EXIT_LABEL]);
+        assert_eq!(wanted_labels(true, false, false), [MENU_LABEL]);
+        // Map, Game, Store, Help, Photo Studio, Settings, Wardrobe Studio, VISF Settings.
+        let (settings, count) = (5, 8);
+        assert_eq!(place(EXIT_LABEL, settings, count), 8);
+        assert_eq!([ACH_LABEL, MENU_LABEL].map(|label| place(label, settings, count)), [5; 2]);
+    }
+
+    #[test]
+    fn a_press_on_exit_game_only_asks_and_the_game_does_not_get_it() {
+        let mut page = Page::new();
+        put(page.scene.rows[PLAY].text, 0x198, EXIT_LABEL);
+        page.scene.rows[PLAY].label = EXIT_LABEL;
+        page.path(PLAY);
+        page.flag(PLAY);
+        assert_eq!(page.press(), Ok(Entry::ExitGame));
+        let mut first = First::NEW;
+        let now = Instant::now();
+        assert_eq!(first.step(true, true, now, || Some(Entry::ExitGame)), (Look::Ours, Some(Entry::ExitGame)));
+        assert_eq!(first.step(true, true, now, || unreachable!()), (Look::Games, None));
+    }
+
+    #[test]
+    fn a_mods_row_without_a_focus_of_its_own_does_not_stop_ours() {
+        let mut page = Page::new();
+        page.scene.rows[PLAY].focus.clear();
+        page.path(TROPHY);
+        page.flag(TROPHY);
+        assert_eq!(page.press(), Ok(Entry::Achievements));
+    }
+
+    #[test]
+    fn a_row_that_came_since_has_the_page_read_again() {
+        let page = Page::new();
+        assert!(unchanged(page.base, &page.scene));
+        put(page.scene.panel, 0x16C, 5u32);
+        assert!(!unchanged(page.base, &page.scene));
+    }
+
+    #[test]
+    fn the_games_settings_row_is_told_from_a_mods_copy_of_it() {
+        let mut page = Page::new();
+        assert_eq!(settings_row(&page.scene.rows).map(|r| r.index), Some(SETTINGS));
+        page.scene.rows[PLAY].label = SETTINGS_LABEL;
+        assert!(settings_row(&page.scene.rows).is_none(), "neither has the id");
+        put(page.scene.rows[SETTINGS].node, 0x134, SETTINGS_ID);
+        assert_eq!(settings_row(&page.scene.rows).map(|r| r.index), Some(SETTINGS));
+    }
+
+    #[test]
+    fn a_mods_text_lookup_stays_behind_ours() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        // SAFETY: a page of the test's own, kept until the process ends.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        put(at, 0, 0xE9u8);
+        put(at, 1, 0x100i32 - 5);
+        put(at, 0x100, 0xC3u8);
+        // SAFETY: the test's own code, which no thread runs.
+        unsafe { hook_text(at) }.unwrap();
+        assert_eq!(ORIGINAL_TEXT.load(O), at + 0x100);
+        assert_eq!(read::<1>(at), Some([0xE9]));
+        assert_ne!(read::<4>(at + 1), Some((0x100i32 - 5).to_le_bytes()));
+        assert!(code_or_jump(at, "56 57"), "a jump is called through");
+        assert!(!code_or_jump(at + 0x100, "56 57"));
+    }
 }

@@ -18,6 +18,13 @@ use super::{saves, text};
 /// How long the engine may take to put itself aside, and how long the saves may. (They wait for others: [`super::patience`].)
 const ASIDE: Duration = Duration::from_secs(1);
 const SAVES: Duration = Duration::from_secs(8);
+/// How long anything else that is told of the end may take. What it needs may be held by a thread or a driver that never comes back, and the game would
+/// stay behind without a window: the next start then finds it running.
+const REST: Duration = Duration::from_secs(3);
+/// How long a crash may take to be written down and reported to Windows before the process is ended all the same, and the code it has then
+/// (`STATUS_UNSUCCESSFUL`: what crashed is in the log).
+const CRASHES: Duration = Duration::from_secs(60);
+const CRASHED: u32 = 0xc000_0001;
 
 pub(super) fn imports() -> Vec<Ours> {
     const NOTICES: [&str; 2] = ["api-ms-win-core-psm-appnotify-l1-1-0.dll", "api-ms-win-core-psm-appnotify-l1-1-1.dll"];
@@ -37,8 +44,14 @@ pub(super) fn imports() -> Vec<Ours> {
     ]
 }
 
-/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]).
-const STOOD_STILL: [usize; 2] = [0x221_5C35, 0x221_5DA9];
+/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The first
+/// is a routine that the thread with the clock calls before it would do so itself, at the next two. Parts of the engine that take long put routines of
+/// their own in its place: the last four.
+const STOOD_STILL: [usize; 7] = [0x23C_F683, 0x221_5C35, 0x221_5DA9, 0x258_B000, 0x29E_0880, 0x390_E0C0, 0x402_AC70];
+
+fn stood_still(rva: usize) -> bool {
+    STOOD_STILL.contains(&rva)
+}
 
 /// Ours has its say when the game ends without being asked.
 pub(super) fn install() {
@@ -47,8 +60,13 @@ pub(super) fn install() {
 
 /// The process is about to end, for the code at `at` crashed. What was handed in to be saved still goes to disk, and nothing goes on shaking.
 fn crashed(at: usize) {
+    // (First of all: anything behind this may wait for what the thread that crashed holds.)
+    let _ = std::thread::Builder::new().name("pc-crashed".into()).spawn(|| {
+        std::thread::sleep(CRASHES);
+        gone(CRASHED);
+    });
     // (The thread that ends the game only looks at the clock. What the others wait for is what one wants to know.)
-    if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
+    if stood_still(at.wrapping_sub(super::base())) {
         tracing::error!("the game has stood still for half a minute and ends itself; this is where its threads are:");
         larp_loader::dump_stacks();
     }
@@ -129,7 +147,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
         if std::thread::Builder::new().name("pc-aside".into()).spawn(told).is_ok() && ready.recv_timeout(ASIDE).is_err() {
             tracing::info!("the engine did not put itself aside in time");
         }
-        crate::render::streamline::ended_in_good_order();
+        in_good_order();
         last_things();
         then();
         gone(0);
@@ -139,17 +157,29 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
     }
 }
 
+fn in_good_order() {
+    if !within(REST, crate::render::streamline::ended_in_good_order) {
+        tracing::warn!("Streamline was not told of the end in time");
+    }
+}
+
 fn last_things() {
     if !saves::settle(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }
-    if let Some(stop) = STOPS.get() {
-        stop();
+    if let Some(&stop) = STOPS.get()
+        && !within(REST, stop)
+    {
+        tracing::warn!("the gamepads did not stop in time, and the game ends");
     }
 }
 
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)
 pub(crate) fn gone(code: u32) -> ! {
+    // TerminateProcess bypasses the profile runtime's normal exit handler.
+    if let Some(result @ (..0 | 1..)) = larp_core::pgo::write_profile() {
+        tracing::warn!(result, "could not flush the LLVM profile before termination");
+    }
     larp_core::logging::written();
     // SAFETY: this process; nothing runs on after it.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
@@ -160,7 +190,7 @@ pub(crate) fn gone(code: u32) -> ! {
 extern "system" fn leave(code: i32) -> ! {
     tracing::info!("the game ends itself ({code}), asked at {}", from());
     if code == 0 {
-        crate::render::streamline::ended_in_good_order();
+        in_good_order();
     }
     last_things();
     gone(code as u32)
@@ -211,6 +241,72 @@ extern "system" fn filter(theirs: usize) -> usize {
 extern "system" fn said(line: *const c_char) {
     if let Some(line) = text(line) {
         larp_loader::note_title_output(&line);
+    }
+}
+
+// ---- Processes of ours -------------------------------------------------------------------------------------------------------------------
+
+/// `windows-sys` has these behind a feature that nothing else here needs.
+mod job {
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    pub(super) const EXTENDED_LIMITS: i32 = 9;
+    pub(super) const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Limits {
+        pub(super) times: [i64; 2],
+        pub(super) flags: u32,
+        pub(super) working_set: [usize; 2],
+        pub(super) processes: u32,
+        pub(super) affinity: usize,
+        pub(super) classes: [u32; 2],
+        pub(super) counters: [u64; 6],
+        pub(super) memory: [usize; 4],
+    }
+    const _: () = assert!(size_of::<Limits>() == 144 && std::mem::offset_of!(Limits, flags) == 16 && std::mem::offset_of!(Limits, counters) == 64);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn CreateJobObjectW(security: *const std::ffi::c_void, name: *const u16) -> HANDLE;
+        pub(super) fn SetInformationJobObject(job: HANDLE, class: i32, of: *const std::ffi::c_void, bytes: u32) -> i32;
+        pub(super) fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
+    }
+}
+
+/// Has a process and all it starts end when this is dropped or when this process ends, whichever way that happens: Windows closes the job's only handle
+/// then. (As `apps/larp`'s `native/follow.rs` has it.)
+pub(crate) struct Bound(HANDLE);
+// SAFETY: a number for something of Windows' that any thread may use.
+unsafe impl Send for Bound {}
+
+impl Bound {
+    pub(crate) fn new(child: &std::process::Child) -> std::io::Result<Bound> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: a job of our own that no other process has a handle of, told one thing by the structure for it, and the child's own handle.
+        unsafe {
+            let job = job::CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let bound = Bound(job);
+            let limits = job::Limits { flags: job::KILL_ON_JOB_CLOSE, ..Default::default() };
+            if job::SetInformationJobObject(job, job::EXTENDED_LIMITS, (&raw const limits).cast(), size_of_val(&limits) as u32) == 0
+                || job::AssignProcessToJobObject(job, child.as_raw_handle()) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(bound)
+        }
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        // SAFETY: ours, once.
+        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -340,6 +436,28 @@ pub fn after_the_one_before() {
 mod tests {
     use super::*;
 
+    /// `tequila.exe+0x23cf683 (write 0x0)`, as the reports of v0.8.0 and v0.8.1 have it, is no crash like any other: the log then gets the threads.
+    #[test]
+    fn a_game_that_stood_still_is_known_by_where_it_ends_itself() {
+        assert!(stood_still(0x23C_F683));
+        assert!(!stood_still(0x23C_F68E) && !stood_still(0));
+    }
+
+    /// In the program itself: each of them is such a write, and there is no other.
+    #[test]
+    #[ignore = "set TEQUILA_TEST_PROGRAM to the player's program"]
+    fn every_place_where_the_engine_ends_itself_is_known() {
+        const WRITES_TO_NOUGHT: [u8; 7] = [0xC7, 0x04, 0x25, 0, 0, 0, 0]; // mov dword ptr [0], ...
+        let file = std::fs::read(std::env::var_os("TEQUILA_TEST_PROGRAM").expect("TEQUILA_TEST_PROGRAM")).unwrap();
+        assert_eq!(blake3::hash(&file).to_hex().as_str(), crate::title::BUILD, "another build of the game");
+        let info = larp_pe::ImageInfo::parse(&file).unwrap();
+        for place in STOOD_STILL {
+            let at = info.rva_to_file_offset(place as u32).unwrap() as usize;
+            assert_eq!(file[at..at + 7], WRITES_TO_NOUGHT, "+{place:#x}");
+        }
+        assert_eq!(file.windows(7).filter(|w| *w == WRITES_TO_NOUGHT).count(), STOOD_STILL.len());
+    }
+
     /// What crashed may never let go of a lock.
     #[test]
     fn the_end_waits_for_a_while_only() {
@@ -351,6 +469,45 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(5) && !*mine);
         drop(mine);
         assert!(within(Duration::from_secs(20), || ()));
+    }
+
+    /// Whoever holds the job may be ended in any way: here the process in the middle is, and the one it started goes with it.
+    #[test]
+    fn a_bound_process_ends_with_whoever_started_it() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        const MIDDLE: &str = "TEQUILA_TEST_BOUND";
+        let waits = || Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        if std::env::var_os(MIDDLE).is_some() {
+            let child = waits();
+            let _bound = Bound::new(&child).unwrap();
+            println!("\nstarted {}", child.id());
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let mut child = waits();
+        let bound = Bound::new(&child).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        // (Windows gives it the code 0 then, as if it had ended by itself.)
+        let began = std::time::Instant::now();
+        drop(bound);
+        child.wait().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10));
+
+        let mut middle = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "system::ending::tests::a_bound_process_ends_with_whoever_started_it", "--nocapture"])
+            .env(MIDDLE, "1").stdout(Stdio::piped()).spawn().unwrap();
+        let id = BufReader::new(middle.stdout.take().unwrap()).lines().find_map(|line| line.unwrap().strip_prefix("started ")?.parse::<u32>().ok()).unwrap();
+        // SAFETY: a plain request, and waits for what it gave.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let last = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            assert!(!last.is_null() && WaitForSingleObject(last, 0) != WAIT_OBJECT_0);
+            middle.kill().unwrap();
+            middle.wait().unwrap();
+            assert_eq!(WaitForSingleObject(last, 10_000), WAIT_OBJECT_0);
+            CloseHandle(last);
+        }
     }
 
     #[test]

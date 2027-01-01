@@ -204,6 +204,11 @@ impl Part {
     }
 }
 
+/// Both ordinary and raw local-light traces consume the card's culled tile list.
+pub(super) fn lamp_trace(hash: u64) -> bool {
+    matches!(Part::of(hash), Some((Group::Lamps, Part::Trace | Part::Packed)))
+}
+
 /// What a group's programs did in this run.
 struct Run {
     /// How its last chain went ([`AS_BEFORE`], [`RAW`] or [`RAW_PACKED`]); nought before the first.
@@ -331,6 +336,8 @@ pub(super) enum Does {
     Nothing,
     /// The raw form; the first word of the engine's constants for it, if it is told something there.
     Raw(Option<u32>),
+    /// The usual one, told to leave its rays raw ([`super::recorder::lamp_history`]): it has no other form.
+    Told,
 }
 
 impl Chains {
@@ -350,6 +357,7 @@ impl Chains {
         match self.next(group, part, group.run(), decide) {
             None => Does::Nothing,
             Some(true) if group.hashes().any(|h| h == hash) => Does::Raw((group == Group::Sun && part == Part::Trace).then(leaves)),
+            Some(true) if part == Part::Packed => Does::Told,
             Some(_) => Does::AsBefore,
         }
     }

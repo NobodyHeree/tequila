@@ -1,8 +1,9 @@
-//! How the game runs, in a corner of the picture, as Darner shows it: F3 has all of it or nothing, F9 goes through its sizes (one line, all of it,
+//! How the game runs, in a corner of the picture, as Darner shows it: F3 has all of it or nothing, F9 goes through its sizes (one thin strip, all of it,
 //! nothing). The look is that of Darner's `overlay/` (GPL-3.0-or-later).
 //!
 //! All of it happens on the panels' thread, twice a second while it is open ([`EVERY`]). A panel that says the same as before is not painted again, and
-//! so not copied for the card either. What this renderer does not know has no line: when the card itself was idle, what a frame copied.
+//! so not copied for the card either; of the whole one only the rows that say something else are drawn ([`Painter`]). What this renderer does not know
+//! has no line: when the card itself was idle, what a frame copied.
 //! In the place of Darner's bar of a frame's phases is what [`render::slow`] notes: how long whatever of ours can hold a frame up took, for each
 //! frame. That is the sum of all threads, so it is no part of the frame's own time.
 mod draw;
@@ -35,11 +36,16 @@ use draw::theme;
 use look::{Look, Part};
 #[allow(unused_imports, reason = "for Tequila's menu, which has these options")]
 pub(crate) use look::set;
-use small::{Pen, Said};
-use stats::{GRAPHS, HISTORY, Piece, Row, Stats, largest_first, metric, small, strong};
+use small::{Few, Pen, Said};
+use stats::{GRAPHS, HISTORY, Painter, Piece, Row, Stats, largest_first, metric, small, strong};
 
 /// How often there are new figures.
 pub(super) const EVERY: Duration = Duration::from_millis(500);
+/// How much there is of the figures after F9: nothing, the strip, all, and nothing again.
+pub(super) fn next_size(now: u8) -> u8 {
+    (now + 1) % 3
+}
+
 /// How much there is of the figures after F3 (0: nothing, 1: one line, 2: all): all if there was nothing, else nothing.
 pub(super) fn shown_or_not(now: u8) -> u8 {
     if now == 0 { 2 } else { 0 }
@@ -132,7 +138,7 @@ struct Facts {
     each: Option<Each>,
     pipelines: u64,
     /// Used and given: of the card's memory, of the PC's that the card reads.
-    card: Option<[[u64; 2]; 2]>,
+    card: [Option<[u64; 2]>; 2],
     kept: Kept,
     memory: Option<Memory>,
     warm: Option<(String, temps::Heat)>,
@@ -214,11 +220,19 @@ impl Facts {
                 rows.push(metric("GAME RAM", format!("{:.1} GB", gigabytes(m.game)), theme::TEXT));
                 rows.push(small("COMMIT", format!("{:.1} GB", gigabytes(m.committed)), theme::MUTED));
             }
-            if let Some([own, beside]) = self.card {
-                let of = |[used, given]: [u64; 2]| format!("{:.1}/{:.1} GB", gigabytes(used), gigabytes(given));
+            let of = |[used, given]: [u64; 2]| format!("{:.1}/{:.1} GB", gigabytes(used), gigabytes(given));
+            if let Some(own) = self.card[0] {
                 let full = own[1] > 0 && own[0] as f64 > own[1] as f64 * 0.85;
                 rows.push(metric("VRAM", of(own), if full { theme::CORAL } else { theme::TEXT }));
+            }
+            if let Some(beside) = self.card[1] {
                 rows.push(small("SHARED", of(beside), theme::MUTED));
+            }
+            if self.card.iter().all(Option::is_some) {
+                let strayed = crate::render::strayed::bytes();
+                if strayed >= crate::render::strayed::WORTH_A_WORD {
+                    rows.push(small("MOVED OUT", format!("{:.1} GB", gigabytes(strayed)), theme::CORAL));
+                }
             }
             parts.push(rows);
         }
@@ -267,7 +281,7 @@ impl Facts {
 
     /// The card's memory by what it is for, with a mark at what Windows gives, and what nobody has a name for at the end.
     fn on_card(&self) -> Vec<Row> {
-        let Some([[used, given], _]) = self.card else { return Vec::new() };
+        let Some([used, given]) = self.card[0] else { return Vec::new() };
         let k = &self.kept;
         let mut all = vec![
             Piece { short: "FIL", name: "FILES' TEXTURES", amount: k.files, colour: [86, 156, 255] },
@@ -278,7 +292,7 @@ impl Facts {
         let mut pieces = largest_first(&all, LEAST_BYTES);
         let named: u64 = all.iter().map(|p| p.amount).sum();
         if used > named {
-            let rest = Piece { short: "DRV", name: "NAMED BY NO POOL", amount: used - named, colour: [84, 92, 110] };
+            let rest = Piece { short: "UNK", name: "NAMED BY NO POOL", amount: used - named, colour: [84, 92, 110] };
             pieces.push(rest.clone());
             all.push(rest);
         }
@@ -300,6 +314,7 @@ enum Says {
 #[derive(Default)]
 pub(super) struct Overlay {
     pen: Option<Pen>,
+    painter: Painter,
     counted: Option<Counted>,
     each: Option<Each>,
     sampled: Option<Instant>,
@@ -318,7 +333,18 @@ impl Overlay {
             Says::All(self.facts(numbers, picture, now, &look).stats(&look))
         } else {
             let slow = numbers.slow.filter(|_| numbers.last.len() >= ENOUGH).map(|s| s[0]);
-            Says::Little(Said::of(numbers.frame, slow, None, look.detail))
+            let celsius = if look.has(Part::Warm) { temps::celsius() } else { None };
+            let few = Few {
+                frame: numbers.frame,
+                slow,
+                shown: numbers.shown,
+                card: numbers.card,
+                processor: numbers.processor.map(|p| p[1]),
+                celsius,
+                card_memory: render::figures::segments()[0],
+                memory: numbers.memory.map(|m| m[0]),
+            };
+            Says::Little(Said::of(&few, &look))
         };
         let pane = self.painted(says, look, picture, settings::panel_scale(), !settings::panel_left());
         if let (true, Some(ms)) = (all, numbers.frame) {
@@ -337,7 +363,7 @@ impl Overlay {
     }
 
     fn facts(&mut self, numbers: &Figures, size: [u32; 2], now: Instant, look: &Look) -> Facts {
-        let (card, memory, counted) = (render::figures::memory(), Memory::now(), render::figures::counted());
+        let (card, memory, counted) = (render::figures::segments(), Memory::now(), render::figures::counted());
         // (Another picture or size of the panel comes in between, and is no new sample.)
         if self.sampled.is_none_or(|at| now.saturating_duration_since(at) >= EVERY * 9 / 10) {
             self.sampled = Some(now);
@@ -348,12 +374,16 @@ impl Overlay {
             };
             let part = |used: u64, all: u64| if all > 0 { used as f32 / all as f32 } else { 0.0 };
             let samples = [
-                numbers.frame.map_or(0.0, |ms| 1000.0 / ms.max(0.001) / 60.0),
-                numbers.processor.map_or(0.0, |p| p[0] / 100.0),
-                memory.map_or(0.0, |m| 1.0 - part(m.free, m.all)),
-                card.map_or(0.0, |[[used, given], _]| part(used, given)),
+                Some(numbers.frame.map_or(0.0, |ms| 1000.0 / ms.max(0.001) / 60.0)),
+                Some(numbers.processor.map_or(0.0, |p| p[0] / 100.0)),
+                Some(memory.map_or(0.0, |m| 1.0 - part(m.free, m.all))),
+                card[0].filter(|&[_, given]| given != 0).map(|[used, given]| part(used, given)),
             ];
             for (graph, sample) in self.graphs.iter_mut().zip(samples) {
+                let Some(sample) = sample else {
+                    graph.clear();
+                    continue;
+                };
                 graph.push_back(sample.clamp(0.0, 1.0));
                 if graph.len() > HISTORY {
                     graph.pop_front();
@@ -389,21 +419,28 @@ impl Overlay {
         {
             return Ok(pane.clone());
         }
-        let margin = (14 * height).div_ceil(941);
+        // (The strip lies at the picture's edges.)
+        let margin = if matches!(says, Says::All(_)) { (14 * height).div_ceil(941) } else { 0 };
+        // (`LARP_PC_OVERLAY_OPT=0`: every row of the whole panel is drawn anew.)
+        let mut by_rows = false;
         let (size, texels) = match &says {
             Says::Little(said) => {
+                self.painter = Painter::default();
                 let pen = match &mut self.pen {
                     Some(pen) => pen,
                     none => none.insert(Pen::new()?),
                 };
-                said.paint(pen, height, scale, 0.9 * look.opacity, look.colours())
+                said.paint(pen, height, scale, (1.5 * look.opacity).min(1.0), look.colours())
             }
             Says::All(stats) => {
                 let mut stats = stats.clone();
                 let usual = look.percent.unwrap_or_else(|| draw::scale_for(height));
                 let room = [width, height].map(|n| n.saturating_sub(2 * margin));
                 let percent = stats::fit(&mut stats, usual, (usual as f32 * scale).round() as u32, room);
-                stats::paint(&stats, percent, 1.0 - look.see)?
+                let ground = 1.0 - look.see;
+                let painted = if small::keeps() { self.painter.paint(&stats, percent, ground) } else { None };
+                by_rows = painted.is_some();
+                painted.map_or_else(|| stats::paint(&stats, percent, ground), Ok)?
             }
         };
         let at = std::array::from_fn(|i| {
@@ -411,6 +448,9 @@ impl Overlay {
             if corner[i] { free.saturating_sub(margin) } else { margin.min(free) }
         });
         let pane = Arc::new(Pane { at, size, texels });
+        if by_rows {
+            self.painter.laid(&pane);
+        }
         self.before = Some((says, look, picture, percent, pane.clone()));
         Ok(pane)
     }

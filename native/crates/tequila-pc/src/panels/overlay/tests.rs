@@ -17,7 +17,7 @@ fn facts() -> Facts {
         made: Made { upscaler: Some(("DLSS", [1704, 960])), hdr: true, reflex: 1, rays: true },
         each: Some(Each { draws: 5312.0, late: 0.0, held }),
         pipelines: 8421,
-        card: Some([[gb(8.6), gb(11.0)], [gb(0.7), gb(15.6)]]),
+        card: [Some([gb(8.6), gb(11.0)]), Some([gb(0.7), gb(15.6)])],
         kept: Kept { files: gb(4.1), free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9), rays: gb(0.2) },
         memory: Some(Memory { game: gb(9.4), committed: gb(14.2), free: gb(12.6), all: gb(31.2), left: gb(30.1) }),
         warm: Some(("64 °C".into(), temps::Heat::Normal)),
@@ -34,6 +34,11 @@ fn values(rows: &[Row]) -> Vec<(&str, &str)> {
 #[test]
 fn f3_shows_all_or_nothing() {
     assert_eq!([0, 1, 2].map(shown_or_not), [2, 0, 0]);
+}
+
+#[test]
+fn f9_goes_from_nothing_to_the_strip_to_all_and_back() {
+    assert_eq!([0, 1, 2].map(next_size), [1, 2, 0]);
 }
 
 #[test]
@@ -66,6 +71,19 @@ fn only_what_is_known_has_a_line() {
 }
 
 #[test]
+fn memory_rows_use_only_successful_segments_from_this_sample() {
+    let mut f = facts();
+    for (i, label, missing) in [(0, "VRAM", "SHARED"), (1, "SHARED", "VRAM")] {
+        f.card = [None, None];
+        f.card[i] = Some([0, 0]);
+        let all = f.stats(&Look::default());
+        let rows = values(&all.rows);
+        assert!(rows.contains(&(label, "0.0/0.0 GB")));
+        assert!(!rows.iter().any(|(name, _)| *name == missing));
+    }
+}
+
+#[test]
 fn what_is_counted_is_said_for_each_frame() {
     let before = Counted { frames: 100, draws: 1000, ..Default::default() };
     let mut now = Counted { frames: 110, draws: 51_000, late: 20, ..Default::default() };
@@ -92,8 +110,85 @@ fn what_says_the_same_is_not_painted_again() {
         let pane = paint(&all, picture, 2.5, true);
         assert!((0..2).all(|i| pane.at[i] + pane.size[i] <= picture[i]), "{picture:?}: {:?} at {:?}", pane.size, pane.at);
     }
-    let little = Says::Little(Said::of(Some(16.7), None, None, true));
-    assert!(paint(&little, [2560, 1440], 1.0, false).size[1] < 60);
+    let little = Says::Little(Said::of(&Few { frame: Some(16.7), ..Few::default() }, &Look::default()));
+    let first = paint(&little, [2560, 1440], 1.0, false);
+    assert!(first.size[1] < 48 && first.at == [0, 0], "thin, and flush: {:?} at {:?}", first.size, first.at);
+    assert!(Arc::ptr_eq(&first, &paint(&little, [2560, 1440], 1.0, false)));
+    let right = paint(&little, [2560, 1440], 1.0, true);
+    assert_eq!(right.at, [2560 - right.size[0], 0]);
+}
+
+/// The panel at the refresh `i`: some figures are others, the graphs go on, what held frames up changes places, and parts of it come and go.
+fn refresh(i: usize) -> Stats {
+    let mut f = facts();
+    f.numbers.frame = Some(14.0 + (i * 7 % 40) as f32 * 0.1);
+    f.graphs.iter_mut().for_each(|g| g.rotate_left(i));
+    f.numbers.waiting = [0, 12, 12, 7][i % 4];
+    if let Some(each) = &mut f.each {
+        each.draws += i as f32;
+        each.held[On::Screen as usize] += (i % 3) as f32 * 400.0;
+    }
+    if i % 5 == 3 {
+        (f.card, f.memory) = ([None, None], None);
+    }
+    let mut stats = f.stats(&Look::default());
+    if i % 6 == 4 {
+        stats.graphs = None;
+        stats.rows.push(small("THIS PANEL", format!("{i} US A FRAME"), theme::MUTED));
+    }
+    if i % 7 == 5 {
+        stats.below.clear();
+    }
+    stats
+}
+
+#[test]
+fn out_of_the_last_panel_it_is_the_same_to_the_texel() {
+    for (pct, ground) in [(75, 1.0), (95, 1.0), (117, 1.0), (117, 0.4), (156, 1.0), (200, 0.75), (234, 1.0), (275, 0.0), (400, 1.0)] {
+        let mut painter = Painter::default();
+        for i in 0..14 {
+            let of = refresh(i);
+            let whole = stats::paint(&of, pct, ground).unwrap();
+            let (size, texels) = painter.paint(&of, pct, ground).unwrap_or_else(|| panic!("{pct} %: letters lie in two rows"));
+            assert!((size, &texels) == (whole.0, &whole.1), "{pct} %, {ground}, refresh {i}");
+            painter.laid(&Arc::new(Pane { at: [0, 0], size, texels }));
+        }
+    }
+    // Another scale and another ground in between, a panel that was never laid, and one with nothing on it.
+    let mut painter = Painter::default();
+    for (i, (pct, ground, lies)) in [(117, 1.0, true), (156, 1.0, true), (156, 0.5, false), (156, 0.5, true), (117, 0.5, true)].into_iter().enumerate() {
+        for of in [refresh(i), Stats::default()] {
+            let (size, texels) = painter.paint(&of, pct, ground).unwrap();
+            assert!((size, texels.clone()) == stats::paint(&of, pct, ground).unwrap(), "{pct} %, {ground}");
+            if lies {
+                painter.laid(&Arc::new(Pane { at: [0, 0], size, texels }));
+            }
+        }
+    }
+}
+
+/// What a refresh of the whole panel costs, all of it drawn and out of the last one: `cargo test --release ... what_a_refresh_costs -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn what_a_refresh_costs() {
+    for picture in [1080, 1440, 2160] {
+        let (pct, mut painter, mut took) = (draw::scale_for(picture), Painter::default(), [Vec::new(), Vec::new()]);
+        // (In turns, so that whatever else the PC does is in both.)
+        for of in (0..200).map(refresh) {
+            let began = Instant::now();
+            std::hint::black_box(stats::paint(&of, pct, 1.0).unwrap());
+            took[0].push(began.elapsed());
+            let began = Instant::now();
+            let (size, texels) = painter.paint(&of, pct, 1.0).unwrap();
+            painter.laid(&Arc::new(Pane { at: [0, 0], size, texels }));
+            took[1].push(began.elapsed());
+        }
+        let [all, rows] = took.map(|mut t| {
+            t.sort();
+            t[t.len() / 2]
+        });
+        println!("{picture} lines: {all:.1?} drawn as a whole, {rows:.1?} out of the last one");
+    }
 }
 
 /// This PC and nothing drawn: every question has an answer or none, and the panel is there.
@@ -114,7 +209,17 @@ fn pictures_of_both_sizes() {
     std::fs::create_dir_all(&folder).unwrap();
     let mut overlay = Overlay::default();
     let n = facts().numbers;
-    let little = Says::Little(Said::of(n.frame, n.slow.map(|s| s[0]), None, true));
+    let few = Few {
+        frame: n.frame,
+        slow: n.slow.map(|s| s[0]),
+        shown: Some(118),
+        card: n.card,
+        processor: n.processor.map(|p| p[1]),
+        celsius: Some(64),
+        card_memory: facts().card[0],
+        memory: facts().memory.map(|m| m.game),
+    };
+    let little = Says::Little(Said::of(&few, &Look::default()));
     for (name, says) in [("small", little), ("full", Says::All(facts().stats(&Look::default())))] {
         for picture in [[1920, 1080], [2560, 1440], [3840, 2160]] {
             let pane = overlay.painted(says.clone(), Look::default(), picture, 1.0, false).unwrap();

@@ -28,6 +28,7 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+larp-wide.workspace = true
 larp-modman.workspace = true
 larp-recomp.workspace = true
 # What converts the game's programs for the native version (feature `native-pack`).
@@ -66,9 +67,6 @@ slow-zones = ["larp-tracy/slow"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
-# VODKA v0.7.7 1e913fe (GPL-3.0-or-later). Training only, link with
-# -Cprofile-generate. Leave off for -Cprofile-use and normal builds.
-pgo-flush = []
 
 [lints]
 workspace = true

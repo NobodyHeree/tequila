@@ -11,7 +11,8 @@
 //! around us, on the game's script thread ([`vehicle`]).
 //!
 //! `LARP_IMPULSE_TRIGGERS=0`: off. `LARP_IMPULSE_WHEELS=0`: slip guessed from the body's speed. `LARP_IMPULSE_GAIN` (0 to 2, 1): how strong.
-//! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over.
+//! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over. `LARP_IMPULSE_COMFORT=1`: strong levels are held back, the
+//! quick pulses are slower and the faintest hum rests ([`felt`], [`Config::gentle`]); without it all go to the triggers as the model has them.
 //! Xbox impulse trigger tuning and vibration scheduling adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -30,6 +31,14 @@ mod wheels;
 const OUTPUT: Duration = Duration::from_millis(20);
 const KEEPALIVE: Duration = Duration::from_millis(250);
 const CHANGE_EPS: f64 = 0.005;
+/// A trigger hears only of a change that a finger can tell: every new level begins its motor's drive anew.
+const TRIGGER_EPS: f64 = 0.02;
+/// A trigger's motor begins at this level, and rests again below the second: a weaker one whines without a shake to be felt.
+const TURNS: f32 = 0.06;
+const RESTS: f32 = 0.05;
+/// Up to here a trigger's level is as the model has it. What is above comes ever closer to the second and never over it.
+const KNEE: f32 = 0.25;
+const CEILING: f32 = 0.45;
 const LOOK_FOR_PAD: Duration = Duration::from_secs(2);
 /// The vehicle's levels end when none came for so long: the game's scripts stand still.
 const STALE_MS: u64 = 250;
@@ -66,6 +75,16 @@ fn test_mode() -> bool {
 fn by_wheels() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| asked("LARP_IMPULSE_WHEELS").is_none_or(|v| v != "0"));
     *ON
+}
+
+fn comfort() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| comfort_asked(asked("LARP_IMPULSE_COMFORT").as_deref()));
+    *ON
+}
+
+/// Only for whoever wants it: by default the triggers are as strong as in 0.7.1.
+fn comfort_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
 }
 
 fn gain() -> f32 {
@@ -119,6 +138,13 @@ pub fn wants_vehicle() -> bool {
 /// # Safety
 /// On the game's script thread, after its update; `base` is where the program of our build is mapped.
 pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
+    // Darner aaf197f7 (GPL-3.0-or-later). The scripts go on behind the map, where the left trigger zooms: nothing is felt of the vehicle there. The
+    // model stays as it is, as in the pause menu, where the scripts rest.
+    // SAFETY: the caller's promise.
+    if unsafe { crate::mouselook::paused(base) } {
+        rest(now_ms());
+        return;
+    }
     let pad = frame::pads_now();
     let (throttle, brake) = (pad.right_trigger, pad.left_trigger);
     let mut model = MODEL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -135,10 +161,17 @@ pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
         // SAFETY: the caller's promise.
         slip: if by_wheels() { unsafe { model.1.read(base, throttle, brake, now_ms) } } else { None },
     });
-    let (lt, rt) = model.0.update(&sample, &Config::with_gain(gain()).only(vibration::on));
-    VEHICLE_LT.store(vibration::vehicle_trigger(lt).to_bits(), Ordering::Relaxed);
-    VEHICLE_RT.store(vibration::vehicle_trigger(rt).to_bits(), Ordering::Relaxed);
+    let (lt, rt) = model.0.update(&sample, &Config::with_gain(gain()).gentle(comfort()).only(vibration::on));
+    VEHICLE_LT.store(lt.to_bits(), Ordering::Relaxed);
+    VEHICLE_RT.store(rt.to_bits(), Ordering::Relaxed);
     VEHICLE_AT.store(now_ms, Ordering::Relaxed);
+}
+
+/// Nothing of the vehicle in the triggers from `now` on.
+fn rest(now: u64) {
+    VEHICLE_LT.store(0, Ordering::Relaxed);
+    VEHICLE_RT.store(0, Ordering::Relaxed);
+    VEHICLE_AT.store(now, Ordering::Relaxed);
 }
 
 /// The one Xbox pad there is: ours in the first place, and the only one of Windows.Gaming.Input's (the same, then).
@@ -164,23 +197,23 @@ pub(crate) fn start() {
     }
 }
 
-fn should_send(last: Option<(GamepadVibration, Instant)>, next: GamepadVibration, now: Instant) -> bool {
+fn should_send(last: Option<(GamepadVibration, Instant)>, next: GamepadVibration, now: Instant, trigger_eps: f64) -> bool {
     let Some((prev, sent_at)) = last else {
         return true;
     };
     let pairs = [
-        (prev.LeftMotor, next.LeftMotor),
-        (prev.RightMotor, next.RightMotor),
-        (prev.LeftTrigger, next.LeftTrigger),
-        (prev.RightTrigger, next.RightTrigger),
+        (prev.LeftMotor, next.LeftMotor, CHANGE_EPS),
+        (prev.RightMotor, next.RightMotor, CHANGE_EPS),
+        (prev.LeftTrigger, next.LeftTrigger, trigger_eps),
+        (prev.RightTrigger, next.RightTrigger, trigger_eps),
     ];
     let changed = pairs
         .iter()
-        .any(|&(a, b)| (a == 0.0) != (b == 0.0) || (a - b).abs() > CHANGE_EPS);
+        .any(|&(a, b, eps)| (a == 0.0) != (b == 0.0) || (a - b).abs() > eps);
     if changed {
         return true;
     }
-    let any_nonzero = pairs.iter().any(|&(_, b)| b > 0.0);
+    let any_nonzero = pairs.iter().any(|&(_, b, _)| b > 0.0);
     any_nonzero && now.saturating_duration_since(sent_at) >= KEEPALIVE
 }
 
@@ -217,9 +250,10 @@ fn output() {
             DRIVING.store(pad.is_some(), Ordering::Release);
         }
         if let Some(current) = &pad {
-            let next = levels(now_ms());
+            let turning = last_sent.map_or([false; 2], |(told, _)| [told.LeftTrigger > 0.0, told.RightTrigger > 0.0]);
+            let next = levels(now_ms(), frame::is_the_pads(), turning);
             let now = Instant::now();
-            if should_send(last_sent, next, now) {
+            if should_send(last_sent, next, now, if comfort() { TRIGGER_EPS } else { CHANGE_EPS }) {
                 match current.SetVibration(next) {
                     Ok(()) => last_sent = Some((next, now)),
                     Err(why) => {
@@ -241,16 +275,23 @@ fn output() {
     DRIVING.store(false, Ordering::Release);
 }
 
-/// The motors now. The triggers rest while another window is in front, and scale with the game's
-/// Vibration & Haptics Strength slider (0..=10) just as the game's own rumble does.
-fn levels(now: u64) -> GamepadVibration {
+/// A trigger's level as its motor gets it from the model's: by the player's strengths, ours and the game's Vibration & Haptics Strength (0..=10), as they
+/// are now. The motor is best felt at a low level; near its full one it stings the finger and whines. (Its last level said whether it is `turning`.)
+fn felt(level: f32, turning: bool, comfort: bool) -> f32 {
+    let level = if comfort && level > KNEE { CEILING - (CEILING - KNEE) * (-(level - KNEE) / (CEILING - KNEE)).exp() } else { level };
+    let level = vibration::vehicle_trigger(level) * crate::feedback::scale();
+    if comfort && level < if turning { RESTS } else { TURNS } { 0.0 } else { level }
+}
+
+/// The motors now. The triggers rest while the input is not the `games`: another window is in front, or something of ours has it.
+fn levels(now: u64, games: bool, turning: [bool; 2]) -> GamepadVibration {
     let (low, high, lt, rt) = if test_mode() {
         test_levels(now)
     } else {
         let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
-        let heard = frame::is_the_games() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
-        let scale = crate::feedback::scale();
-        let (lt, rt) = if heard { (load(&VEHICLE_LT) * scale, load(&VEHICLE_RT) * scale) } else { (0.0, 0.0) };
+        let heard = games && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
+        let of = |level, turning| if heard { felt(load(level), turning, comfort()) } else { 0.0 };
+        let (lt, rt) = (of(&VEHICLE_LT, turning[0]), of(&VEHICLE_RT, turning[1]));
         (f32::from(low) / 65535.0, f32::from(high) / 65535.0, lt, rt)
     };
     let [low, high, lt, rt] = [low, high, lt, rt].map(|level| f64::from(level.clamp(0.0, 1.0)));
@@ -319,6 +360,7 @@ struct Config {
     wheel_abs_gain: f32,
     shift_gain: f32,
     damage_gain: f32,
+    damage_freq_hz: f32,
     impact_gain: f32,
     landing_gain: f32,
     motor_floor: f32,
@@ -349,11 +391,21 @@ impl Config {
             wheel_abs_gain: 0.35,
             shift_gain: 0.28,
             damage_gain: 0.22,
+            damage_freq_hz: 9.0,
             impact_gain: 0.60,
             landing_gain: 0.55,
             motor_floor: 0.08,
             max_trigger: 1.0,
         }
+    }
+
+    /// The pulses slow enough for the output: at 50 Hz a wave of 15 Hz has three levels, others each time round, and is felt as a rough buzz.
+    fn gentle(mut self, on: bool) -> Self {
+        if on {
+            self.abs_freq_hz = 8.0;
+            self.damage_freq_hz = 6.0;
+        }
+        self
     }
 
     /// The feedback with the cases switched off in the menu
@@ -588,7 +640,7 @@ impl Engine {
             rt = rt.max(c.drift_gain * angle * (speed / 15.0).clamp(0.0, 1.0));
         }
         if s.engine_health < 0.4 && throttle > 0.1 {
-            self.damage_phase += TAU * 9.0 * dt;
+            self.damage_phase += TAU * c.damage_freq_hz * dt;
             if self.damage_phase > TAU {
                 self.damage_phase -= TAU;
             }
@@ -790,6 +842,54 @@ mod tests {
         assert_eq!(peak_without(Some(Source::Braking), &lock), (0.0, 0.0));
     }
 
+    /// A crash is felt while the player drives, and not while the game is paused, by whichever of its flags.
+    #[test]
+    fn nothing_is_felt_of_the_vehicle_while_the_game_is_paused() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        // The levels and the model are the process's.
+        if !crate::alone(concat!(module_path!(), "::nothing_is_felt_of_the_vehicle_while_the_game_is_paused"), &[("LARP_IMPULSE_WHEELS", &"0")]) {
+            return;
+        }
+        // What `mouselook::paused` reads of the image: the player, and the front end's, the player's, the menu's and the system's pause.
+        const PLAYER: usize = 0x0ab5_6e38;
+        const PAUSES: [usize; 4] = [0x0984_8c01, 0x0abb_e2e0, 0x0abb_e2e1, 0x0744_6278];
+        // SAFETY: room of our own; only the pages that are read are there.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x0b00_0000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        for at in PAUSES.into_iter().chain([PLAYER]) {
+            // SAFETY: within that room.
+            assert!(!unsafe { VirtualAlloc((base + at) as _, 8, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+        let at_speed = |speed: f32| {
+            std::thread::sleep(Duration::from_millis(16));
+            // SAFETY: `base` has all that is read with the wheels switched off.
+            unsafe { vehicle(base, Some(Vehicle { airborne: false, speed, local: [0.0, speed, 0.0], engine_health: 1.0 })) };
+        };
+        let felt = || (load(&VEHICLE_LT), load(&VEHICLE_RT));
+
+        for pause in PAUSES {
+            at_speed(25.0);
+            at_speed(5.0);
+            assert!(felt().0 > 0.0 && felt().1 > 0.0, "a crash is felt: {:?}", felt());
+            // SAFETY: on pages of ours.
+            unsafe {
+                ((base + PLAYER) as *mut u64).write(1);
+                ((base + pause) as *mut u8).write(1);
+            }
+            let before = now_ms();
+            at_speed(25.0);
+            assert_eq!(felt(), (0.0, 0.0), "{pause:#x}");
+            assert!(VEHICLE_AT.load(Ordering::Relaxed) >= before);
+            assert_eq!(MODEL.lock().unwrap().0.prev_speed, 5.0, "the model stays as it is");
+            // SAFETY: as above. (Without a player nothing else of the image is read.)
+            unsafe {
+                ((base + PLAYER) as *mut u64).write(0);
+                ((base + pause) as *mut u8).write(0);
+            }
+        }
+    }
+
     #[test]
     fn the_test_cycle_covers_every_motor() {
         assert_eq!(test_levels(0), (0.0, 0.0, 1.0, 0.0));
@@ -806,6 +906,7 @@ mod tests {
         let tiny = GamepadVibration { LeftMotor: 0.203, ..zero };
         let bigger = GamepadVibration { LeftMotor: 0.25, ..zero };
 
+        let should_send = |last, next, now| should_send(last, next, now, TRIGGER_EPS);
         assert!(should_send(None, zero, t0));
         assert!(!should_send(Some((zero, t0)), zero, t0 + Duration::from_secs(5)));
         assert!(should_send(Some((zero, t0)), active, t0 + OUTPUT));
@@ -813,5 +914,89 @@ mod tests {
         assert!(should_send(Some((active, t0)), active, t0 + KEEPALIVE));
         assert!(should_send(Some((active, t0)), bigger, t0 + OUTPUT));
         assert!(should_send(Some((active, t0)), zero, t0 + OUTPUT));
+    }
+
+    #[test]
+    fn a_trigger_hears_of_fewer_changes_than_a_grip_but_always_of_its_end() {
+        let t0 = Instant::now();
+        let at = |level| GamepadVibration { RightTrigger: level, ..Default::default() };
+        let sends = |from, to, eps| should_send(Some((at(from), t0)), at(to), t0 + OUTPUT, eps);
+        assert!(!sends(0.20, 0.215, TRIGGER_EPS) && sends(0.20, 0.23, TRIGGER_EPS));
+        assert!(sends(0.20, 0.215, CHANGE_EPS), "without LARP_IMPULSE_COMFORT=1");
+        assert!(sends(0.01, 0.0, TRIGGER_EPS) && sends(0.0, 0.01, TRIGGER_EPS));
+        let grip = |level| GamepadVibration { LeftMotor: level, ..Default::default() };
+        assert!(should_send(Some((grip(0.2), t0)), grip(0.21), t0 + OUTPUT, TRIGGER_EPS));
+    }
+
+    #[test]
+    fn a_strong_trigger_level_is_held_below_the_ceiling_and_a_weak_one_is_kept() {
+        let _lock = vibration::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        vibration::reset_for_test();
+        assert_eq!([0.08, 0.14, KNEE].map(|level| felt(level, false, true)), [0.08, 0.14, KNEE]);
+        let strong: Vec<f32> = (0..=75).map(|i| felt(KNEE + i as f32 / 100.0, false, true)).collect();
+        assert!(strong.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= 0.0101), "still louder for more, and no step: {strong:?}");
+        assert!(strong.iter().all(|&level| level < CEILING));
+        assert_eq!([0.02, 0.55, 1.0].map(|level| felt(level, false, false)), [0.02, 0.55, 1.0], "without LARP_IMPULSE_COMFORT=1");
+        // At a lower strength the lightest hum of the brakes would turn nothing.
+        vibration::set_strength(vibration::TRIGGER_KEY, 60.0);
+        assert_eq!((felt(0.08, false, true), felt(0.08, true, true)), (0.0, 0.0));
+        // Around the level it begins at, a motor doesn't go on and off.
+        assert_eq!(felt(0.09, false, true), 0.0);
+        assert!(felt(0.09, true, true) > RESTS);
+        vibration::reset_for_test();
+    }
+
+    #[test]
+    fn the_triggers_are_softened_only_for_whoever_asks() {
+        assert!([None, Some(""), Some("0"), Some("off"), Some("2")].iter().all(|v| !comfort_asked(*v)));
+        assert!([Some("1"), Some(" 1 "), Some("on"), Some("TRUE")].iter().all(|v| comfort_asked(*v)));
+        // What a wheelspin's level is on the motor, with nothing set.
+        if !crate::alone(concat!(module_path!(), "::the_triggers_are_softened_only_for_whoever_asks"), &[]) {
+            return;
+        }
+        DRIVING.store(true, Ordering::Release);
+        VEHICLE_RT.store(0.55f32.to_bits(), Ordering::Relaxed);
+        VEHICLE_AT.store(1_000, Ordering::Relaxed);
+        assert_eq!(levels(1_000, true, [false; 2]).RightTrigger, f64::from(0.55f32));
+    }
+
+    #[test]
+    fn the_gentle_pulses_are_slower_and_nothing_else_differs() {
+        let (was, now) = (Config::with_gain(1.0), Config::with_gain(1.0).gentle(true));
+        // Six levels of the output to a wave at least.
+        assert!([now.abs_freq_hz, now.damage_freq_hz].iter().all(|hz| 50.0 / hz >= 6.0));
+        let back = Config { abs_freq_hz: was.abs_freq_hz, damage_freq_hz: was.damage_freq_hz, ..now };
+        assert_eq!(format!("{back:?}"), format!("{was:?}"));
+        assert_eq!(format!("{:?}", was.gentle(false)), format!("{was:?}"));
+    }
+
+    /// Each way of turning the vibration off reaches a trigger that is shaking, with no new reading of the vehicle.
+    #[test]
+    fn vibration_off_silences_the_triggers_at_once() {
+        // The levels and the settings are the process's.
+        if !crate::alone(concat!(module_path!(), "::vibration_off_silences_the_triggers_at_once"), &[]) {
+            return;
+        }
+        let now = now_ms();
+        VEHICLE_LT.store(0.6f32.to_bits(), Ordering::Relaxed);
+        VEHICLE_RT.store(0.6f32.to_bits(), Ordering::Relaxed);
+        VEHICLE_AT.store(now, Ordering::Relaxed);
+        let triggers = |games| {
+            let told = levels(now, games, [true; 2]);
+            assert_eq!((told.LeftMotor, told.RightMotor), (0.0, 0.0));
+            (told.LeftTrigger > 0.0, told.RightTrigger > 0.0)
+        };
+        assert_eq!(triggers(true), (true, true));
+        assert_eq!(triggers(false), (false, false), "another window");
+        for key in [vibration::STRENGTH_KEY, vibration::TRIGGER_KEY] {
+            vibration::set_strength(key, 0.0);
+            assert_eq!(triggers(true), (false, false), "{key}");
+            vibration::set_strength(key, 100.0);
+            assert_eq!(triggers(true), (true, true), "{key}");
+        }
+        crate::feedback::set_strength(0);
+        assert_eq!(triggers(true), (false, false), "the game's slider");
+        crate::feedback::set_strength(10);
+        assert_eq!(triggers(true), (true, true));
     }
 }

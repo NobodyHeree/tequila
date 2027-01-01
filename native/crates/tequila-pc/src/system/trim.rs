@@ -7,7 +7,7 @@
 //! done while a pipeline is wanted or the driver's own threads work, nor for a while after ([`Why::quiet`], [`FILES_QUIET`]).
 use std::collections::HashMap;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
@@ -21,8 +21,10 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const PAGE: usize = 4096;
-/// The game's own memory lies below this ([`super::memory`]).
-const OTHERS_FROM: usize = 1 << 40;
+/// Windows gives no lower address. (The game's own memory lies below 1 TiB ([`super::memory`]), but so may the driver's files: the game's program knows no
+/// high addresses, so Windows puts what the driver maps among the lowest there are. On one PC (Windows 11, driver 621.47) they were at 4 and 75 GiB, and while
+/// only what lies above 1 TiB was looked at, nothing ever went back. What is of the game's has no file's name, or the name of one that is only read.)
+const FROM: usize = 1 << 16;
 
 /// What goes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,17 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// Bytes that went back since the start.
 static WENT: AtomicU64 = AtomicU64::new(0);
+/// Somebody has very little memory left ([`pressed`]).
+static PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Memory gets so short that pipelines may have to go, each of which costs a frame when it is wanted again. What the driver has mapped of its files is
+/// gigabytes that nobody misses, and our own pack and list of pipelines are read once: that goes back as soon as nothing was compiled for
+/// [`PRESSED_QUIET`]. (Nothing where the player has this off.)
+pub(crate) fn pressed() {
+    PRESSED.store(true, Relaxed);
+}
+
+const PRESSED_QUIET: Duration = Duration::from_secs(2);
 
 /// Counts at once.
 pub(crate) fn set(mode: Mode) {
@@ -69,6 +82,15 @@ pub(crate) fn set(mode: Mode) {
 
 fn mode() -> Mode {
     [Mode::Off, Mode::Driver, Mode::Files, Mode::Whole][usize::from(MODE.load(Relaxed)).min(3)]
+}
+
+/// Whether working-set trimming is enabled (`ram_trim != off`).
+pub(crate) fn enabled() -> bool {
+    mode() != Mode::Off
+}
+
+fn may_trim_drivers(world: bool, mode: Mode) -> bool {
+    !world && mode != Mode::Off
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,11 +180,11 @@ struct Stretch {
     driver: bool,
 }
 
-/// The mapped files outside the game's memory, those of the driver first.
+/// The mapped files, those of the driver first.
 fn files(all: bool) -> Vec<Stretch> {
     const SMALLEST: usize = 1 << 20;
     let mut names: HashMap<usize, Option<bool>> = HashMap::new();
-    let (mut list, mut at, mut asked) = (Vec::new(), OTHERS_FROM, 0u32);
+    let (mut list, mut at, mut asked) = (Vec::new(), FROM, 0u32);
     // SAFETY: noughts are fine for it.
     let mut said: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a question about this process, with room for the answer.
@@ -195,6 +217,27 @@ fn files(all: bool) -> Vec<Stretch> {
     list
 }
 
+/// Takes all of the driver's files with programs out of this process' memory, at once. Nothing is lost: Windows keeps the pages for as long as nobody
+/// else wants the room, and they are read again where the driver looks. How many bytes of them are open. (Only while no pipeline is being made: the driver
+/// holds a lock while it reads.)
+pub(crate) fn the_drivers() -> u64 {
+    if !may_trim_drivers(crate::render::frames::world_drawn(), mode()) {
+        return 0;
+    }
+    const PIECE: usize = 64 << 20;
+    let mut open = 0;
+    for s in files(false).iter().filter(|s| s.driver) {
+        for at in (s.at..s.at + s.bytes).step_by(PIECE) {
+            // SAFETY: of pages that are not held this takes them out of the working set, and says that they were not held. If they are gone by now it only
+            // fails.
+            unsafe { VirtualUnlock(at as *const _, PIECE.min(s.at + s.bytes - at)) };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        open += s.bytes as u64;
+    }
+    open
+}
+
 /// The PC's memory and what is free of it.
 fn memory() -> Option<(u64, u64)> {
     // SAFETY: a question with a structure that says how large it is.
@@ -225,6 +268,8 @@ fn work() {
     let mut list = Vec::new();
     let mut whole: Option<(Instant, Duration)> = None;
     let mut told = (Instant::now(), 0);
+    // (Until so much was gone through once.)
+    let mut pressed = false;
     loop {
         std::thread::sleep(LOOKS);
         let mode = mode();
@@ -234,7 +279,13 @@ fn work() {
         let Some((total, free)) = memory() else { continue };
         let why = wanted(mode, total, free, has(), on);
         on = why.is_some();
-        let Some(why) = why.filter(|why| busy.elapsed() >= why.quiet()) else { continue };
+        if PRESSED.swap(false, Relaxed) && on && !pressed {
+            pressed = true;
+            // (The driver may have looked at all of it since the list was gone through last.)
+            listed = None;
+        }
+        pressed &= on;
+        let Some(why) = why.filter(|why| busy.elapsed() >= if pressed { PRESSED_QUIET } else { why.quiet() }) else { continue };
         if mode == Mode::Whole {
             if whole.is_none_or(|(since, rest)| since.elapsed() >= rest) {
                 let (before, began) = (has(), Instant::now());
@@ -248,13 +299,13 @@ fn work() {
             continue;
         }
         if listed.is_none_or(|since| since.elapsed() >= LISTED) {
-            (listed, list) = (Some(Instant::now()), files(mode == Mode::Files));
+            (listed, list) = (Some(Instant::now()), files(mode == Mode::Files || pressed));
             list.reverse();
         }
         let began = Instant::now();
         while began.elapsed() < LOOKS && !crate::render::compiles() {
             let Some(next) = list.last_mut() else { break };
-            if next.driver && busy.elapsed() < FILES_QUIET {
+            if next.driver && busy.elapsed() < if pressed { PRESSED_QUIET } else { FILES_QUIET } {
                 break;
             }
             let bytes = next.bytes.min(AT_A_TIME);
@@ -262,6 +313,7 @@ fn work() {
             (next.at, next.bytes) = (next.at + bytes, next.bytes - bytes);
             if next.bytes == 0 {
                 list.pop();
+                pressed &= !list.is_empty();
             }
             WENT.fetch_add(taken, Relaxed);
             if taken > 0 {
@@ -269,7 +321,7 @@ fn work() {
             }
         }
         let went = WENT.load(Relaxed);
-        if went > told.1 && told.0.elapsed() >= Duration::from_secs(30) {
+        if went > told.1 && (told.0.elapsed() >= Duration::from_secs(30) || (list.is_empty() && went - told.1 >= 256 * MIB)) {
             tracing::info!("system: memory went back ({why:?}, {} MiB were free): {} MiB of files, {} since the start", free / MIB, (went - told.1) / MIB, went / MIB);
             told = (Instant::now(), went);
         }
@@ -295,6 +347,17 @@ mod tests {
         assert_eq!(runs([1, 1, 0, 1 | 1 << 22, 1, 1 | 1 << 23, 1, 1].into_iter()), [(0, 2), (4, 1), (6, 2)]);
         assert!(of_the_driver(r"\Device\HarddiskVolume3\Users\a\AppData\Local\NVIDIA\DXCache\12ab.nvph") && !of_the_driver(r"\Device\HarddiskVolume3\a\render.pack"));
         assert_eq!(["driver-cache", "soft", "whole", "off", "what"].map(Mode::named), [Some(Mode::Driver), Some(Mode::Files), Some(Mode::Whole), Some(Mode::Off), None]);
+    }
+
+    #[test]
+    fn driver_cache_trim_skips_in_world_and_when_off() {
+        assert!(!may_trim_drivers(false, Mode::Off));
+        assert!(!may_trim_drivers(true, Mode::Driver));
+        assert!(!may_trim_drivers(true, Mode::Files));
+        assert!(!may_trim_drivers(true, Mode::Whole));
+        assert!(may_trim_drivers(false, Mode::Driver));
+        assert!(may_trim_drivers(false, Mode::Files));
+        assert!(may_trim_drivers(false, Mode::Whole));
     }
 
     #[test]

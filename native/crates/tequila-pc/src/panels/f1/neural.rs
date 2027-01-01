@@ -8,17 +8,17 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "enabled",
         "Enable DLSS 5",
-        "Turns on NVIDIA's DLSS 5 neural rendering. After the frame has been upscaled, an AI model works on the finished picture and adjusts its tone and fine detail; the rows below set how much. It costs extra GPU time, so expect fewer frames per second. It needs DLSS as the upscaler, or FSR or DittoSR with frame generation on. If NVIDIA's library refuses (card, driver or model too old), the picture stays as it is without it and the status line says why. Experimental. Default: Off.",
+        "Turns on NVIDIA's DLSS 5 neural rendering. After the frame has been upscaled, an AI model works on the finished picture and adjusts its tone and fine detail; the rows below set how much. It costs extra GPU time, so expect fewer frames per second. It needs DLSS as the upscaler, or FSR or DittoSR with frame generation on. Force on skips VRAM pressure, over-budget, guardrail and backoff pauses (it can overfill VRAM and stutter). If NVIDIA's library refuses (card, driver or model too old), the picture stays as it is without it and the status line says why. Experimental. Default: Off.",
     ),
     (
         "preset",
         "NR Preset",
-        "Which of NVIDIA's four neural models (0 to 3) does the work. Tequila passes the number straight through and has no names for them, so try each in the same spot and keep the one you like. Changing it reloads the model, so expect a short hitch. If the picture looks wrong, go back to 0. Default: 0.",
+        "Which of NVIDIA's neural models does the work (DLSSNR.Hint.Render.Preset): Auto (0) leaves the choice to the DLL, A (1) is the first model, B (2) the newer, faster one, and 3 has no name yet. Unavailable presets fall back to the DLL's shipping default (the current DLL ships weights for HT and CC_SMALL_FP8). Changing it reloads the model, so expect a short hitch. Default: Auto.",
     ),
     (
         "style",
         "NR Style",
-        "The look variant (0 to 3) NVIDIA's model applies. Preset picks the model, Style picks how its result looks, and Intensity decides how much of it you get. Tequila has no names for the four; compare them standing still in a bright scene and keep the one you like. Default: 0.",
+        "The look variant NVIDIA's model applies (DLSSNR.Style). Standard (0) is the baseline look, Natural (1) keeps lighting and skin closer to the game, Cinematic (2) applies stronger filmic contrast and tone, and Style 3 (3) has no official name in the DLL. Applies live and resets temporal history. Default: Standard.",
     ),
     (
         "intensity",
@@ -62,8 +62,10 @@ pub(super) fn label(k: &str) -> String {
 }
 fn choices(k: &str) -> Vec<String> {
     match k {
-        "preset" | "style" => (0..4).map(|i| i.to_string()).collect(),
-        "enabled" | "mask" | "ui" => vec!["Off".into(), "On".into()],
+        "preset" => larp_game::settings::NR_PRESET_NAMES.iter().map(|name| (*name).into()).collect(),
+        "style" => vec!["Standard".into(), "Natural".into(), "Cinematic".into(), "Style 3".into()],
+        "enabled" => vec!["Off".into(), "On".into(), "Force on".into()],
+        "mask" | "ui" => vec!["Off".into(), "On".into()],
         _ => {
             let mut result = Vec::new();
             if k == "skin" {
@@ -74,11 +76,31 @@ fn choices(k: &str) -> Vec<String> {
         }
     }
 }
-/// The enable switch, NR Passes and NR Color Tone use settings.ini. The other model options use dlss5.ini.
+/// Rows that are options of settings.ini, which F10 has too (and NR Passes and NR Color Tone). The others are in dlss5.ini.
+const LEVELS: &[(&str, &str)] = &[
+    ("preset", "nr_preset"),
+    ("style", "nr_style"),
+    ("intensity", "nr_intensity"),
+    ("tone", "nr_tone"),
+    ("structure", "nr_structure"),
+    ("skin", "nr_skin"),
+];
+fn level(row: &str) -> Option<&'static str> {
+    LEVELS.iter().find(|(of, _)| *of == row).map(|(_, key)| *key)
+}
+/// The choice of an option of settings.ini that counts now, none: its default.
+fn chosen(key: &str) -> Option<usize> {
+    let shown = crate::settings::shown();
+    let o = shown.iter().find(|o| o.def.key == key)?;
+    match &o.fixed {
+        Some((value, _)) => o.def.choices.iter().position(|c| c.text == value.as_str()),
+        None => o.pick,
+    }
+}
 const ENABLED: &str = "neural_rendering";
 fn enabled() -> usize {
     crate::settings::shown().iter().find(|o| o.def.key == ENABLED).map_or(0, |o| match &o.fixed {
-        Some((value, _)) => usize::from(value == "on"),
+        Some((value, _)) => o.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value.as_str())).unwrap_or(0),
         None => o.pick.unwrap_or(0),
     })
 }
@@ -132,13 +154,17 @@ pub(super) fn row(key: &str) -> Row {
     let o = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     Row {
         values: choices(key),
-        at: if key == "enabled" { enabled() } else { get(o, key) },
+        at: match level(key) {
+            Some(setting) => chosen(setting).unwrap_or_else(|| default_index(key)),
+            None if key == "enabled" => enabled(),
+            None => get(o, key),
+        },
         help: ROWS[idx(key)].2.into(),
     }
 }
 fn encode(o: Options) -> String {
     rows()
-        .filter(|k| *k != "enabled")
+        .filter(|k| *k != "enabled" && level(k).is_none())
         .map(|k| format!("{k} = {}\n", choices(k)[get(o, k)]))
         .collect()
 }
@@ -147,10 +173,14 @@ fn decode(s: &str) -> Options {
     for line in s.lines() {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
-            if let Some(i) = choices(k)
-                .iter()
-                .position(|item| item.eq_ignore_ascii_case(v.trim()))
-            {
+            let v = v.trim();
+            let pos = choices(k).iter().position(|item| item.eq_ignore_ascii_case(v)).or_else(|| {
+                (k == "style" || k == "preset")
+                    .then(|| v.parse::<usize>().ok())
+                    .flatten()
+                    .filter(|&i| i < choices(k).len())
+            });
+            if let Some(i) = pos {
                 put(&mut o, k, i);
             }
         }
@@ -158,15 +188,32 @@ fn decode(s: &str) -> Options {
     o
 }
 pub(super) fn load(path: &Path) {
-    let o = std::fs::read_to_string(path.with_file_name("dlss5.ini"))
+    let file = path.with_file_name("dlss5.ini");
+    let o = std::fs::read_to_string(&file)
         .map(|s| decode(&s))
         .unwrap_or(DEFAULTS);
+    // The levels were in this file before they were options of settings.ini: what the player had goes over there, once.
+    let mut moved = Vec::new();
+    for &(row, key) in LEVELS {
+        if get(o, row) != default_index(row) {
+            moved.push(if chosen(key).is_none() { crate::settings::choose(key, Some(get(o, row))) } else { Ok(()) });
+        }
+    }
+    if !moved.is_empty() {
+        let all = moved.into_iter().collect::<Result<(), _>>();
+        if let Err(e) = all.and_then(|()| super::save(&file, &encode(o)).map_err(|e| e.to_string())) {
+            tracing::warn!("DLSS 5: its levels stay in dlss5.ini: {e}");
+        }
+    }
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = o;
     nr::configure(o);
 }
 pub(super) fn set(path: &Path, key: &str, index: Option<usize>) -> Result<(), String> {
     if key == "enabled" {
         return crate::settings::choose(ENABLED, index);
+    }
+    if let Some(setting) = level(key) {
+        return crate::settings::choose(setting, index);
     }
     let mut guard = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = *guard;
@@ -185,10 +232,28 @@ fn every_neural_choice_round_trips() {
         for i in 0..choices(k).len() {
             let mut o = DEFAULTS;
             assert!(put(&mut o, k, i));
-            assert_eq!(decode(&encode(o)), o);
             assert_eq!(get(o, k), i);
+            if let Some(setting) = level(k) {
+                // (Its choices are the row's, in their order, and an older file's are still read.)
+                let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == setting).unwrap();
+                assert_eq!(def.choices.len(), choices(k).len(), "{k}");
+                if k == "style" || k == "preset" {
+                    // (Shown by their names; the file has the style's word and the preset's number.)
+                    assert_eq!(def.choices[i].value as usize, i);
+                    assert_eq!(decode(&format!("{k} = {i}")), o);
+                    assert_eq!(decode(&format!("{k} = {}", choices(k)[i])), o);
+                    assert_eq!(def.target.layer_default(), Some(if k == "style" { "standard" } else { "0" }));
+                } else {
+                    assert!(def.choices[i].text.eq_ignore_ascii_case(&choices(k)[i]), "{k}[{i}]");
+                    assert_eq!(decode(&format!("{k} = {}", choices(k)[i])), o);
+                    assert_eq!(def.target.layer_default().map(str::to_ascii_lowercase), Some(choices(k)[default_index(k)].to_ascii_lowercase()));
+                }
+            } else {
+                assert_eq!(decode(&encode(o)), o);
+            }
         }
     }
+    assert_eq!(choices("enabled"), vec!["Off", "On", "Force on"]);
     assert_eq!(
         decode("skin = nan\nintensity = 500%\npreset = 99"),
         DEFAULTS

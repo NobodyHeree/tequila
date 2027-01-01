@@ -21,21 +21,27 @@
 //! 0602c2384acbb3b2 and a78d088fa55aa495), in light on an HDR10 one, before
 //! the picture is encoded for the display (88f437208de70cbf and
 //! 6cf64d35bc433830). [`in_light`] says where the layer does as that.
+//!
+//! With RenoDX HDR (`crate::hdr::is_renodx`) the scene is graded before any
+//! interface is over it: in the title's own list, ahead of its interface
+//! composite, where it presents one plane ([`grade_scene`]), and at the
+//! present where the interface is a plane of its own ([`grade_presented`]).
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(include_str!("../../../shaders/reno4/shared.hlsli"), "\n", r#"
 Texture2D<float4> plane : register(t0);
 Texture2D<float4> scene : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float peak_nits; // `graded` alone
 };
 struct Corner {
     float4 at : SV_Position;
@@ -109,7 +115,18 @@ float4 cover_of_scene(Corner c) : SV_Target {
     float cover = 1.0 - saturate(min(through.r, min(through.g, through.b)));
     return max(ceil(cover * 255.0), 1.0) / 255.0;
 }
-"#;
+float3 renodx(float3 nits, float3 luminance) {
+    return tq_reno4(nits, luminance, paper_white_nits, peak_nits);
+}
+// flags & 4: the scene is linear, in nits over ACEScg's primaries (the title's
+// before its output pass); else PQ over BT.2020 (the picture it presents).
+float4 graded(Corner c) : SV_Target {
+    float4 col = plane.Load(int3(c.at.xy, 0));
+    if ((flags & 4u) != 0u)
+        return float4(renodx(col.rgb, float3(0.2722287, 0.6740818, 0.0536895)), col.a);
+    return float4(linear_to_pq(renodx(pq_to_linear(col.rgb), float3(0.2627, 0.6780, 0.0593))), col.a);
+}
+"#);
 
 /// A view that reads its texture's alpha in all four channels.
 const ALPHA_ALONE: u32 = 3 | 3 << 3 | 3 << 6 | 3 << 9 | 1 << 12;
@@ -129,6 +146,8 @@ enum Laid {
     Blended,
     /// Computed from it, in light ([`in_light`]).
     InLight,
+    /// No plane: the scene itself, graded for RenoDX HDR.
+    Graded,
 }
 
 /// `LARP_HDR_UI_LIGHT` (unset: at a 4K output; 1: at every one; 0: at none):
@@ -215,7 +234,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 3,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -292,6 +311,7 @@ impl Pass {
         let ps = match (laid, format) {
             (Laid::InLight, DXGI_FORMAT_R8_UNORM) => s!("cover_of_scene"),
             (Laid::InLight, _) => s!("over_scene"),
+            (Laid::Graded, _) => s!("graded"),
             _ => s!("texel"),
         };
         let ps = crate::host::compile(SOURCE, ps, s!("ps_5_1"))?;
@@ -372,9 +392,259 @@ pub(crate) fn record(
     // (An alpha is no colour to be encoded for the display.)
     let hdr = crate::hdr::hdr_active() && format != DXGI_FORMAT_R8_UNORM;
     let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-    let white = if laid == Laid::InLight { crate::hdr::interface_white() } else { crate::hdr::paper_white() };
+    // FG's R8 coverage pass must use the same nits as the visible UI.
+    let white = if blend && (hdr || laid == Laid::InLight) && crate::hdr::is_renodx() {
+        crate::hdr::ui_nits()
+    } else if laid == Laid::InLight {
+        crate::hdr::interface_white()
+    } else {
+        crate::hdr::paper_white()
+    };
     let target = host.rtv(0, Some(back), None);
-    draw(pass, &host.device, list, target, size, format, laid, (plane, viewed), scene, [white.to_bits(), flags])
+    draw(pass, &host.device, list, target, size, format, laid, (plane, viewed), scene, [white.to_bits(), flags, 0])
+}
+
+/// The scene is linear, before the title's output pass (`graded`'s flag).
+const LINEAR: u32 = 4;
+
+fn grading(flags: u32) -> [u32; 3] {
+    [crate::hdr::paper_white().to_bits(), flags, crate::tonemap::peak_in_use().to_bits()]
+}
+
+/// Whether the scene is graded now: RenoDX HDR asked for, and the swap chain
+/// in HDR10. False for good in the other modes, which stay as they are.
+#[inline]
+pub(crate) fn grades() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(crate::hdr::is_renodx) && crate::hdr::hdr_active() && crate::reno4::mapper() == 2 && !crate::tonemap::lut_active()
+}
+
+/// Presents seen by [`grade_presented`], and how many there had been, plus
+/// one, when the title last laid its interface over the scene itself (0: never).
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static COMPOSITE: AtomicU64 = AtomicU64::new(0);
+/// The title records a frame ahead of the present of the one before: for so
+/// many presents behind a composite a picture is taken to have had one.
+const COMPOSITE_HOLDS: u64 = 8;
+
+/// Whether a picture has no interface in it, by those two counts.
+fn bare(presents: u64, composite: u64) -> bool {
+    composite == 0 || presents.saturating_sub(composite - 1) > COMPOSITE_HOLDS
+}
+
+/// The scene of a list graded already: the interface may be drawn in pieces.
+static GRADED: Mutex<Vec<(usize, u64, usize)>> = Mutex::new(Vec::new());
+
+/// A copy of the scene for [`grade_scene`] to read: one for all lists. Each
+/// writes it before it reads it, on the one graphics queue, and leaves it in
+/// the state a copy writes in.
+struct SceneCopy {
+    size: [u32; 2],
+    format: i32,
+    texture: ID3D12Resource,
+}
+static SCENE_COPY: Mutex<Option<SceneCopy>> = Mutex::new(None);
+
+/// A texture of ours for the grading.
+fn texture(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: size[0].into(),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    let result = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) };
+    if let Err(e) = result {
+        not_graded(format_args!("no {}x{} texture of format {} ({e})", size[0], size[1], format.0));
+        return None;
+    }
+    made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, t))
+}
+
+fn not_graded(why: std::fmt::Arguments) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("RenoDX HDR: the scene is shown as HDR10 has it: {why} (said once)");
+    }
+}
+
+fn graded_first(at: &'static str) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let bit = if at == AT_COMPOSITE { 1 } else { 2 };
+    if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let [white, _, peak] = grading(0).map(f32::from_bits);
+        tracing::info!(white, peak, "RenoDX.4 fallback before first LUT: the scene is graded {at} (first time)");
+    }
+}
+const AT_COMPOSITE: &str = "in front of the title's interface composite";
+const AT_PRESENT: &str = "at the present, under the interface's plane";
+
+/// Before a draw with a pipeline of these shader `hashes` into `target`
+/// alone, viewed as `view`: if it is the title's interface composite under
+/// HDR10, the scene in the target is graded. True if anything was recorded:
+/// the list's state is then that of our pass.
+pub(crate) fn grade_scene<'a>(
+    list: &crate::host::HostList,
+    target: crate::object::This,
+    view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    hashes: impl Iterator<Item = &'a str> + Clone,
+) -> bool {
+    use windows::core::Interface;
+    if !crate::hudless::names(hashes, &crate::hudless::HDR_COMPOSITE) {
+        return false;
+    }
+    COMPOSITE.store(PRESENTS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else { return false };
+    let Some(scene) = crate::resource::host_copy(target) else { return false };
+    let key = (std::ptr::from_ref(list) as usize, list.id(), scene.texture.as_raw() as usize);
+    let mut done = GRADED.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(&key) {
+        return false;
+    }
+    // (Whatever comes of it: a second piece finds the first in the scene.)
+    done.retain(|k| k.0 != key.0 || k.1 == key.1);
+    if done.len() >= 16 {
+        done.remove(0);
+    }
+    done.push(key);
+    drop(done);
+    // SAFETY: a live texture.
+    let desc = unsafe { scene.texture.GetDesc() };
+    let layout = list.layout_of_now(&scene, 0);
+    if !crate::hudless::plain(&desc) || layout != Some(crate::barriers::LAYOUT_RENDER_TARGET) {
+        not_graded(format_args!("the interface composite's target is no plain texture drawn into ({layout:?})"));
+        return false;
+    }
+    let format = view.map(|v| v.Format).filter(|f| f.0 != 0).unwrap_or(desc.Format);
+    let size = [desc.Width as u32, desc.Height];
+    let Some(pass) = pass(&host.device) else { return false };
+    if pass.pipeline(&host.device, format, Laid::Graded).is_none() {
+        return false;
+    }
+    let mut slot = SCENE_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    let copy = match slot.as_ref().filter(|c| (c.size, c.format) == (size, desc.Format.0)) {
+        Some(copy) => copy.texture.clone(),
+        None => {
+            let state = D3D12_RESOURCE_STATE_COPY_DEST;
+            let Some(made) = texture(&host.device, size, desc.Format, D3D12_RESOURCE_FLAG_NONE, state) else {
+                return false;
+            };
+            // (The one before lives on with the lists that hold it.)
+            *slot = Some(SceneCopy { size, format: desc.Format.0, texture: made.clone() });
+            made
+        }
+    };
+    drop(slot);
+    // (The title's barriers still held back go first: they are what ends the
+    // scene's writes.)
+    list.flush_pending_barriers();
+    list.note_gpu_work();
+    crate::cardzones::own(list, "layer: RenoDX HDR's grading of the scene");
+    crate::hudless::copy_out(list, &scene.texture, crate::barriers::LAYOUT_RENDER_TARGET, &copy);
+    let [read, rest] = [D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST];
+    let target = host.rtv(0, Some(&scene.texture), view);
+    // SAFETY: an open list; our copy, in the state a copy writes in.
+    unsafe { list.list.ResourceBarrier(&[crate::host::transition(&copy, rest, read)]) };
+    draw(pass, &host.device, &list.list, target, size, format, Laid::Graded, (&copy, format), None, grading(LINEAR));
+    // SAFETY: as above.
+    unsafe { list.list.ResourceBarrier(&[crate::host::transition(&copy, read, rest)]) };
+    list.keep(&copy);
+    list.hold(Box::new(scene));
+    graded_first(AT_COMPOSITE);
+    true
+}
+
+/// What [`grade_presented`] draws into, and the lists it draws on, each with
+/// the flight it was sent as.
+struct Presented {
+    picture: Option<([u32; 2], Arc<crate::resource::HostTexture>)>,
+    lists: Vec<(crate::host::HostList, u64)>,
+}
+// SAFETY: host objects that are free-threaded, used by whoever holds the lock.
+unsafe impl Send for Presented {}
+static PRESENTED: Mutex<Presented> = Mutex::new(Presented { picture: None, lists: Vec::new() });
+
+/// The picture `shown` of a present, graded, for every use the present has
+/// for it; `None` where it stays as it is: not with RenoDX HDR, or the title
+/// laid its interface over it itself (its scene was graded before that).
+///
+/// One texture for all presents: they send what reads it to the graphics
+/// queue before the next one is drawn, behind it.
+pub(crate) fn grade_presented(
+    host: &crate::host::Host,
+    shown: &crate::resource::HostTexture,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Option<Arc<crate::resource::HostTexture>> {
+    if !grades() {
+        return None;
+    }
+    let presents = PRESENTS.fetch_add(1, Ordering::Relaxed);
+    if format != DXGI_FORMAT_R10G10B10A2_UNORM || !bare(presents, COMPOSITE.load(Ordering::Relaxed)) {
+        return None;
+    }
+    let pass = pass(&host.device)?;
+    pass.pipeline(&host.device, format, Laid::Graded)?;
+    let mut own = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+    if own.picture.as_ref().is_none_or(|p| p.0 != size) {
+        let rest = D3D12_RESOURCE_STATE_COMMON;
+        let made = texture(&host.device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rest)?;
+        let made = Arc::new(crate::resource::HostTexture::own(made, rest.0 as u32));
+        if let Some(before) = own.picture.replace((size, made)) {
+            crate::host::retire(before);
+        }
+    }
+    let picture = own.picture.as_ref()?.1.clone();
+    let finished = crate::host::finished();
+    let at = match own.lists.iter().position(|(_, flown)| *flown <= finished) {
+        Some(at) => at,
+        None => {
+            let list = host.new_list().ok()?;
+            list.close();
+            own.lists.push((list, 0));
+            own.lists.len() - 1
+        }
+    };
+    let list = &own.lists[at].0;
+    list.reset();
+    list.hold(Box::new(picture.clone()));
+    list.note_gpu_work();
+    crate::cardzones::layer(&list.list, false, "layer: RenoDX HDR's grading of the picture");
+    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+    crate::barriers::record_textures(&list.list, &read);
+    let [rest, drawn] = [D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET];
+    let target = host.rtv(0, Some(&picture.texture), None);
+    // SAFETY: an open list of ours; our texture, at rest before and after.
+    unsafe { list.list.ResourceBarrier(&[crate::host::transition(&picture.texture, rest, drawn)]) };
+    draw(pass, &host.device, &list.list, target, size, format, Laid::Graded, (&shown.texture, format), None, grading(0));
+    // SAFETY: as above.
+    unsafe { list.list.ResourceBarrier(&[crate::host::transition(&picture.texture, drawn, rest)]) };
+    crate::barriers::record_textures(&list.list, &unread);
+    crate::cardzones::layer_close(&list.list);
+    list.close();
+    let flown = if crate::host::late() {
+        host.execute_own(list)
+    } else {
+        host.execute(&[list]);
+        0
+    };
+    own.lists[at].1 = flown;
+    graded_first(AT_PRESENT);
+    Some(picture)
 }
 
 /// [`record`]'s draw, `laid` so into the view `target` with the shader's
@@ -389,7 +659,7 @@ fn draw(
     laid: Laid,
     (plane, viewed): (&ID3D12Resource, DXGI_FORMAT),
     scene: Option<&ID3D12Resource>,
-    constants: [u32; 2],
+    constants: [u32; 3],
 ) -> bool {
     let Some(pipeline) = pass.pipeline(device, format, laid) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % DRAWS * VIEWS;
@@ -474,6 +744,10 @@ mod tests {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
         use windows::core::Interface;
+        // One software device at a time: with several made and let go on
+        // threads of their own the process ends now and then (0xc0000005).
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: every object lives through the blocking fence wait; the
         // textures are SIDE rows of SIDE texels, as are what they are filled from
         // and read into.
@@ -534,9 +808,9 @@ mod tests {
             if cover {
                 list.ClearRenderTargetView(target, &[0.0; 4], None);
             }
-            let constants = [white.to_bits(), flags];
+            let constants = [white.to_bits(), flags, PEAK.to_bits()];
             let scene = (laid == Laid::InLight).then_some(&under);
-            let of = (&plane, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let of = if laid == Laid::Graded { (&under, format) } else { (&plane, DXGI_FORMAT_R8G8B8A8_UNORM) };
             assert!(draw(&pass, &device, &list, target, [SIDE as u32; 2], format, laid, of, scene, constants));
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -593,6 +867,8 @@ mod tests {
         [10000.0, 10000.0, 10000.0],
     ];
     const WHITE: f32 = 465.0;
+    /// The display's brightest, for the grading.
+    const PEAK: f32 = 1000.0;
 
     /// The nits of a code of the display's encoding (0 to 1).
     fn nits(code: f64) -> f64 {
@@ -679,6 +955,79 @@ mod tests {
             }
         }
         assert!(off[0] < 6.0 && off[1] > 2.0 * off[0], "{off:?} codes");
+    }
+
+    #[test]
+    fn photopic_hdr10_and_hud_brightness() {
+        let (plane, scene) = planes();
+        let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let Some(seen) = laid_over(Laid::Graded, ten, &plane, &scene, 0, 203.0) else { return };
+        let mut prev = -1.0;
+        for (y, row) in seen.iter().enumerate() {
+            assert_eq!(row, &[row[0]; SIDE]);
+            assert_eq!(row[0] >> 30, 3);
+            for code in codes(row[0]) {
+                assert!(nits(code / 1023.0) <= f64::from(PEAK) * 1.01);
+            }
+            if SCENE[y] == [SCENE[y][0]; 3] {
+                let out = nits(codes(row[0])[0] / 1023.0);
+                assert!(out > prev, "grey {} -> {out}, prev {prev}", SCENE[y][0]);
+                prev = out;
+            }
+        }
+        assert!(prev > 700.0);
+        assert_eq!(seen[0][0], 3 << 30);
+        let mut hud = [[0; SIDE]; SIDE];
+        for row in &mut hud { row[1] = u32::MAX; }
+        for requested in [48.0f32, 178.0, 203.0, 500.0] {
+            for mode in [Laid::InLight, Laid::Blended] {
+                let image = laid_over(mode, ten, &hud, &seen, 2, requested).unwrap();
+                let measured = nits(codes(image[0][1])[0] / 1023.0);
+                eprintln!("PhotopicDRT HUD {requested} -> {measured:.2} nits");
+                assert!((measured - f64::from(requested)).abs() < 0.01 * f64::from(requested));
+                for y in 0..SIDE { assert_eq!(image[y][0] & 0x3fff_ffff, seen[y][0] & 0x3fff_ffff); }
+            }
+        }
+    }
+
+    #[test]
+    fn the_grading_of_the_linear_scene_is_the_same_curve() {
+        // Greys, in a format of four bytes a texel.
+        let grey = |nits: f32| {
+            let half = half_bits(nits);
+            // 11 bits: 5 of exponent, 6 of mantissa; 10 bits: 5 and 5.
+            let (eleven, ten) = (half >> 4, half >> 5);
+            eleven | eleven << 11 | ten << 22
+        };
+        let light = [0.0f32, 1.0, 4.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 2.0, 8.0];
+        let scene: Texels = std::array::from_fn(|y| [grey(light[y]); SIDE]);
+        let Some(seen) = laid_over(Laid::Graded, DXGI_FORMAT_R11G11B10_FLOAT, &scene, &scene, LINEAR, 150.0) else { return };
+        for (y, row) in seen.iter().enumerate() {
+            let red = row[0] & 0x7ff;
+            let made = if red == 0 { 0.0 } else { 2f64.powi((red >> 6) as i32 - 15) * (1.0 + f64::from(red & 63) / 64.0) };
+            let linear = light[y] as f64;
+            let pq = (crate::hdr::pq_encode(linear) * 1023.0).round() as u32;
+            let scene = [[pq | (pq << 10) | (pq << 20) | (3 << 30); SIDE]; SIDE];
+            let hdr = laid_over(Laid::Graded, DXGI_FORMAT_R10G10B10A2_UNORM, &scene, &scene, 0, 150.0).unwrap();
+            let wanted = nits(codes(hdr[0][0])[0] / 1023.0);
+            assert!((made - wanted).abs() <= wanted / 30.0 + 0.005, "{} nits: {made}, not {wanted}", light[y]);
+        }
+    }
+
+    /// A power of two (or 0) as a half float.
+    fn half_bits(v: f32) -> u32 {
+        if v == 0.0 { 0 } else { ((v.log2() as i32 + 15) as u32) << 10 }
+    }
+
+    #[test]
+    fn a_picture_with_the_titles_interface_in_it_is_not_graded_again() {
+        assert!(bare(0, 0) && bare(1000, 0), "never a composite");
+        assert!(!bare(0, 1), "recorded before the first present");
+        for behind in 0..=COMPOSITE_HOLDS {
+            assert!(!bare(100 + behind, 101), "{behind}");
+        }
+        assert!(bare(101 + COMPOSITE_HOLDS, 101), "the interface is a plane again");
+        assert!(!bare(99, 101), "recorded ahead of the present");
     }
 
     #[test]

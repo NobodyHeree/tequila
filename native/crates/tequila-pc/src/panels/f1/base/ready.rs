@@ -35,7 +35,7 @@ fn of_option(key: &str) -> &'static str {
 /// Why a row of the menu's own file cannot be changed.
 fn why(row: &str) -> &'static str {
     let always = ALWAYS.iter().find(|(of, _)| *of == row).map(|(_, why)| *why);
-    always.or_else(|| super::at_once::why(row)).or_else(|| lighting::locked(row).then(|| lighting::locked_note(row).map(extra::name)).flatten()).unwrap_or(LATER)
+    always.or_else(|| super::at_once::why(row)).or_else(|| lighting::locked(row).then(|| lighting::locked_note(row).map(extra::name)).flatten()).unwrap_or_else(|| of_option(row))
 }
 
 /// Why a row does nothing in this program yet; none for one that works. The menu shows such a row dim, with this in place of its help, and changes

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_game::settings::NrLevel;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -27,6 +28,7 @@ use super::dlss::{GetParams, Map, Ngx, ONE, held, slot, well};
 use super::generate::{self, Copies, Lie, Said, plain, texture, turn};
 use super::neural_direct::{self, Direct};
 use super::nvidia_files::{NEURAL as LIBRARY, folders};
+use super::passes::{Is, turn_batch};
 use super::textures::Tex;
 use crate::d3d::err;
 
@@ -46,8 +48,13 @@ const TOLD_AFTER: Duration = Duration::from_secs(2);
 // ---- What is wanted -----------------------------------------------------------------------------------------------------------------------
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// The player chose Neural Rendering's "force on".
+static FORCE: AtomicBool = AtomicBool::new(false);
+/// The part of the size it works at unless the player chose another. Above it the picture hardly comes closer to that of the whole size, while the cost
+/// goes on growing with the number of pixels.
+pub(crate) const USUAL_PART: f32 = 0.7;
 /// How much of the picture's width and height the model works at (bits of a float).
-static PART: AtomicU32 = AtomicU32::new(1f32.to_bits());
+static PART: AtomicU32 = AtomicU32::new(USUAL_PART.to_bits());
 /// Counts how often it was switched: what was refused before is tried again.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// It takes no frame as things are (refused, or no NGX): nothing is copied for it.
@@ -60,6 +67,21 @@ pub(crate) fn ask(on: bool) {
         WORKED.store(false, Relaxed);
         NO_USE.store(false, Relaxed);
     }
+}
+
+/// "force on" (`true`), or one of the other choices. Counts from the next frame on.
+pub(crate) fn ask_force(on: bool) {
+    if FORCE.swap(on, Relaxed) != on {
+        EPOCH.fetch_add(1, Relaxed);
+        NO_USE.store(false, Relaxed);
+    }
+}
+
+/// Whether "force on" or `LARP_NR_FORCE=1` keeps Neural Rendering active through
+/// VRAM pressure, over-budget pauses, guardrails, device-loss/crash auto-disable
+/// and direct/unlocked-FG pauses. Missing DLL/NGX/hardware checks still apply.
+pub(super) fn forced() -> bool {
+    FORCE.load(Relaxed) || super::dlss_inputs::nr_force_env()
 }
 
 pub(crate) fn ask_part(part: f32) {
@@ -92,17 +114,17 @@ pub(crate) fn ask_color(color: f32) {
 /// The model has worked since it was switched on.
 static WORKED: AtomicBool = AtomicBool::new(false);
 
-/// The card's device is gone. If the model had a part in this session, the next start is without it.
+/// The card's device is gone. If the model had a part in this session, the next start is without it (unless forced on).
 pub(super) fn lost() {
-    if ASKED.load(Relaxed) && WORKED.load(Relaxed) {
+    if ASKED.load(Relaxed) && WORKED.load(Relaxed) && !forced() {
         crate::settings::off_after_loss("neural_rendering");
     }
 }
 
 /// The run crashed in the model's library: the next start is without the model, or it would crash again and again. (Tequila leaves it out after any
-/// run that ended without saying goodbye while it was on, the Task Manager's doing too: `nr-session.lock`.) `LARP_NR_GUARDRAILS=0`: it stays on.
+/// run that ended without saying goodbye while it was on, the Task Manager's doing too: `nr-session.lock`.) `LARP_NR_GUARDRAILS=0` or force on: it stays on.
 pub(super) fn crashed(place: &str) {
-    if ASKED.load(Relaxed) && guarded() && is_the_models(place) {
+    if ASKED.load(Relaxed) && guarded() && !forced() && is_the_models(place) {
         crate::settings::off_after_loss("neural_rendering");
     }
 }
@@ -140,13 +162,41 @@ impl Options {
 
 static OPTIONS: Mutex<Options> = Mutex::new(DEFAULTS);
 
-/// They count from the next frame on. (With another preset the model is made anew.)
-pub(crate) fn configure(options: Options) {
-    let before = std::mem::replace(&mut *held(&OPTIONS), options);
-    if before.preset != options.preset {
+/// One of the levels, which are options of `settings.ini`, from the next frame on; not chosen: as [`DEFAULTS`] has it.
+pub(crate) fn ask_level(of: NrLevel, value: Option<f32>) {
+    let mut options = held(&OPTIONS);
+    let (level, usual, least) = match of {
+        NrLevel::Intensity => (&mut options.intensity, DEFAULTS.intensity, 0.0),
+        NrLevel::Structure => (&mut options.structure, DEFAULTS.structure, 0.0),
+        NrLevel::Tone => (&mut options.tone, DEFAULTS.tone, 0.0),
+        NrLevel::Skin => (&mut options.skin, DEFAULTS.skin, DEFAULTS.skin),
+    };
+    *level = value.filter(|v| v.is_finite()).map_or(usual, |v| v.clamp(least, 1.0));
+}
+
+/// The model's preset (`DLSSNR.Hint.Render.Preset`), an option of `settings.ini`: 0 to 3. A change makes the model anew.
+pub(crate) fn ask_preset(preset: Option<u32>) {
+    let preset = preset.map_or(DEFAULTS.preset, |v| v.min(3));
+    let mut options = held(&OPTIONS);
+    let before = options.preset;
+    options.preset = preset;
+    drop(options);
+    if before != preset {
         EPOCH.fetch_add(1, Relaxed);
         NO_USE.store(false, Relaxed);
     }
+}
+
+/// The model's look (`DLSSNR.Style`), an option of `settings.ini`: 0 standard, 1 natural, 2 cinematic, 3. Counts from the next frame on.
+pub(crate) fn ask_style(style: Option<u32>) {
+    let mut options = held(&OPTIONS);
+    options.style = style.map_or(DEFAULTS.style, |v| v.min(3));
+}
+
+/// The others, which are F1's alone (`mask` and `ui` stay in `dlss5.ini`). They count from the next frame on.
+pub(crate) fn configure(Options { mask, ui, .. }: Options) {
+    let mut options = held(&OPTIONS);
+    *options = Options { mask, ui, ..*options };
 }
 
 /// Whether it is wanted, and whether it made a picture lately.
@@ -163,9 +213,10 @@ pub(crate) fn status() -> String {
     if !ASKED.load(Relaxed) {
         return "DLSS 5 is off".into();
     }
+    let tag = if forced() { "DLSS 5 (force on)" } else { "DLSS 5" };
     match held(&SESSION).told.last.as_str() {
-        "" => "DLSS 5: no frame yet".into(),
-        state => format!("DLSS 5: {state}"),
+        "" => format!("{tag}: no frame yet"),
+        state => format!("{tag}: {state}"),
     }
 }
 
@@ -212,11 +263,15 @@ impl Way {
         self.ran = Some(inputs);
     }
 
-    /// Nobody wants them any more.
+    /// A present in flight still owns its copies. Leave the common cache
+    /// alone if frame generation or Frame Warp is using it too.
     fn let_go(&mut self) {
         self.pending.clear();
         self.ran = None;
-        generate::copies_go();
+        ANY.store(false, Release);
+        if generate::asked().0 == 0 && !super::warp::wanted() {
+            generate::copies_go();
+        }
     }
 }
 
@@ -240,6 +295,9 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
 /// They were recorded in the list of this number.
 pub(super) fn recorded(list: u64, inputs: Inputs) {
     let mut way = held(&WAY);
+    if !ASKED.load(Relaxed) || NO_USE.load(Acquire) {
+        return;
+    }
     way.recorded(list, inputs);
     ANY.store(true, Release);
 }
@@ -289,12 +347,66 @@ const VIEWS: u32 = 4;
 /// Passes until a view is written again: two a present, and more presents than are ever on their way.
 const PASSES: u32 = 64;
 
+/// Each Made owns immutable proxy and output resources. Reserve the low bit for
+/// resolve and zero for the original recording path. COM addresses can be reused.
+fn view_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(2);
+    if super::dlss::pipe_opt() { NEXT.fetch_add(2, Relaxed) } else { 0 }
+}
+
+/// Between consecutive stages the previous output returns home at exactly
+/// the point the next one becomes writable. Finish even on an NGX error.
+struct Outputs<'a> {
+    list: &'a ID3D12GraphicsCommandList7,
+    last: Option<&'a ID3D12Resource>,
+    generation: u64,
+}
+
+impl<'a> Outputs<'a> {
+    fn new(list: &'a ID3D12GraphicsCommandList7, generation: u64) -> Self {
+        Self { list, last: None, generation }
+    }
+
+    fn write(&mut self, next: &'a ID3D12Resource) {
+        let last = self.last.replace(next);
+        if self.generation == 0 {
+            // SAFETY: the previous stage is done recording and next is a different output at home.
+            unsafe {
+                if let Some(last) = last {
+                    turn(self.list, &[last], Lie::Written, Lie::Home);
+                }
+                turn(self.list, &[next], Lie::Home, Lie::Written);
+            }
+        } else if let Some(last) = last {
+            turn_batch(self.list, &[(last, Is::Written, Is::Home), (next, Is::Home, Is::Written)]);
+        } else {
+            turn_batch(self.list, &[(next, Is::Home, Is::Written)]);
+        }
+    }
+}
+
+impl Drop for Outputs<'_> {
+    fn drop(&mut self) {
+        if let Some(last) = self.last {
+            if self.generation == 0 {
+                // SAFETY: write left this texture writable on the same open list.
+                unsafe { turn(self.list, &[last], Lie::Written, Lie::Home) };
+            } else {
+                turn_batch(self.list, &[(last, Is::Written, Is::Home)]);
+            }
+        }
+    }
+}
+
 struct Bridge {
     device: ID3D12Device,
     signature: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     next: AtomicU32,
+    tags: [AtomicU64; PASSES as usize],
+    #[cfg(test)]
+    view_writes: AtomicU32,
 }
 
 impl Bridge {
@@ -350,6 +462,9 @@ impl Bridge {
                 views: device.CreateDescriptorHeap(&heap).map_err(err("room for views"))?,
                 signature,
                 next: AtomicU32::new(0),
+                tags: [const { AtomicU64::new(0) }; PASSES as usize],
+                #[cfg(test)]
+                view_writes: AtomicU32::new(0),
             })
         }
     }
@@ -357,15 +472,24 @@ impl Bridge {
     /// Records one pass over `over` texels of `into`.
     ///
     /// # Safety
-    /// An open list; what is read is at home, `into` lies [`Lie::Written`], and all live until it has run.
-    unsafe fn pass(&self, list: &ID3D12GraphicsCommandList7, read: &[(&ID3D12Resource, DXGI_FORMAT)], into: (&ID3D12Resource, DXGI_FORMAT), over: [u32; 2], constants: Constants) {
-        let first = self.next.fetch_add(1, Relaxed) % PASSES * VIEWS;
+    /// An open list. Only the first input can change within a generation and mode.
+    /// All textures start at home (except the last output) and live until the list runs.
+    unsafe fn pass<'a>(&self, outputs: &mut Outputs<'a>, read: &[(&ID3D12Resource, DXGI_FORMAT)], into: (&'a ID3D12Resource, DXGI_FORMAT), over: [u32; 2], constants: Constants) {
+        outputs.write(into.0);
+        let list = outputs.list;
+        let slot = self.next.fetch_add(1, Relaxed) % PASSES;
+        let first = slot * VIEWS;
+        // SESSION serializes recording. Keep advancing the ring even on a hit:
+        // the input picture can rotate while earlier lists still use its view.
+        let tag = outputs.generation | u64::from(constants.resolve);
+        let cached = outputs.generation != 0 && self.tags[slot as usize].load(Relaxed) == tag;
         // SAFETY: the caller's; the views are this pass's alone until the ring comes round.
         unsafe {
             let start = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
             let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let place = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * (first + i) as usize };
-            for (i, &(texture, format)) in read.iter().enumerate() {
+            let count = if cached { 1 } else { read.len() };
+            for (i, &(texture, format)) in read.iter().take(count).enumerate() {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -374,8 +498,13 @@ impl Bridge {
                 };
                 self.device.CreateShaderResourceView(texture, Some(&desc), place(i as u32));
             }
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: into.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
-            self.device.CreateUnorderedAccessView(into.0, None, Some(&desc), place(VIEWS - 1));
+            if !cached {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: into.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+                self.device.CreateUnorderedAccessView(into.0, None, Some(&desc), place(VIEWS - 1));
+                self.tags[slot as usize].store(tag, Relaxed);
+            }
+            #[cfg(test)]
+            self.view_writes.fetch_add(count as u32 + u32::from(!cached), Relaxed);
             let constants = Constants { first, ..constants };
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.signature);
@@ -614,6 +743,12 @@ fn guarded() -> bool {
     *ON.get_or_init(|| says("LARP_NR_GUARDRAILS"))
 }
 
+/// LARP_PC_NR_PRESSURE=0 keeps the original over-budget guardrails.
+fn pressure_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_NR_PRESSURE"))
+}
+
 /// The library is called past NGX.
 static PAST: AtomicBool = AtomicBool::new(false);
 
@@ -622,7 +757,7 @@ static PAST: AtomicBool = AtomicBool::new(false);
 /// there from VODKA v0.8.0; GPL-3.0-or-later.)
 fn beside_unlocked() -> bool {
     static RESTS: OnceLock<bool> = OnceLock::new();
-    *RESTS.get_or_init(|| guarded() && std::env::var("LARP_NR_DIRECT_LEGACY").is_ok_and(|v| v.trim() == "0")) && PAST.load(Relaxed) && super::generate::unlocked()
+    !forced() && *RESTS.get_or_init(|| guarded() && std::env::var("LARP_NR_DIRECT_LEGACY").is_ok_and(|v| v.trim() == "0")) && PAST.load(Relaxed) && super::generate::unlocked()
 }
 
 /// Over its room by so much for so many frames in a row, or by much more once, and the model goes. (To open the phone takes some for a moment.)
@@ -653,11 +788,31 @@ struct Room {
 impl Room {
     const NEW: Room = Room { frame: 0, strained: 0, pause: None, back: None };
 
+    /// On budgets up to 12 GiB leave 384 MiB for the engine, elsewhere 128 MiB.
+    /// With the existing thresholds this pauses a small card below 320 MiB for
+    /// twelve frames, or below 128 MiB immediately. Resume only with room for
+    /// the new textures, the reserve and SPARE, after the refused-allocation
+    /// signal has cleared. A creation already in flight counts as resident.
+    fn pressure(&mut self, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
+        let budget = memory.filter(|&[_, room]| room != 0).map(|[used, room]| {
+            let reserve = if room <= 12 << 30 { 384 << 20 } else { 128 << 20 };
+            [used, room.saturating_sub(reserve).max(1)]
+        });
+        if !there && (!roomy || budget.is_some_and(|[used, room]| room.saturating_sub(used) < need.saturating_add(SPARE))) {
+            let slow = self.back.is_some_and(|at| self.frame - at <= JUST) || memory.is_some_and(|[used, room]| room != 0 && used.saturating_sub(room) > FAR_OVER);
+            let pause = self.pause.get_or_insert(Pause { good: 0, roomy: 0, slow });
+            pause.slow |= slow;
+            // No good sample during a refusal, even if the budget just rose.
+            return self.lacks(false, None, need, false);
+        }
+        self.lacks(there, budget, need, roomy)
+    }
+
     /// Whether the model has to do without this frame. `there`: it is made. `memory`: what is used and how much may be; `need`: what it takes itself.
     fn lacks(&mut self, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
         self.frame += 1;
-        let over = |by: u64| memory.is_some_and(|[used, room]| room != 0 && used > room + by);
-        self.strained = if over(SLACK) { self.strained + 1 } else { 0 };
+        let over = |by: u64| memory.is_some_and(|[used, room]| room != 0 && used.saturating_sub(room) > by);
+        self.strained = if over(SLACK) { self.strained.saturating_add(1) } else { 0 };
         let Some(pause) = &mut self.pause else {
             // (Never for its own memory; one that is not made yet begins only where there is room.)
             if !(if there { over(FAR_OVER) || self.strained >= STRAINED } else { over(0) }) {
@@ -667,7 +822,7 @@ impl Room {
             self.pause = Some(Pause { good: 0, roomy: 0, slow: over(FAR_OVER) || again });
             return true;
         };
-        let good = !there && memory.is_some_and(|[used, room]| used + need + SPARE <= room);
+        let good = !there && memory.is_some_and(|[used, room]| room.saturating_sub(used) >= need.saturating_add(SPARE));
         pause.good = if good { pause.good + 1 } else { 0 };
         pause.roomy = if good && roomy { pause.roomy + 1 } else { 0 };
         if if pause.slow { pause.good >= SLOW_FRAMES } else { pause.roomy >= ROOMY_FRAMES || pause.good >= FRAMES } {
@@ -676,6 +831,17 @@ impl Room {
         }
         true
     }
+}
+
+fn check_memory(room: &mut Room, forced: bool, guarded: bool, pressure: bool, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
+    if forced {
+        *room = Room::NEW;
+        return false;
+    }
+    if !guarded {
+        return false;
+    }
+    if pressure { room.pressure(there, memory, need, roomy) } else { room.lacks(there, memory, need, roomy) }
 }
 
 /// What the textures around the model take.
@@ -700,6 +866,7 @@ struct Key {
 
 struct Made {
     key: Key,
+    generation: u64,
     /// Each pass owns its own temporal history.
     features: Vec<Feature>,
     /// Built once when the available pass count is known.
@@ -879,7 +1046,7 @@ fn make(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen
     } else {
         "it works on the picture as shown".into()
     };
-    Ok(Made { key, features, status, aside, between, out })
+    Ok(Made { key, generation: view_generation(), features, status, aside, between, out })
 }
 
 fn bridge(device: &ID3D12Device) -> Result<&'static Bridge, String> {
@@ -908,12 +1075,16 @@ pub(super) unsafe fn over(
 ) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
     let mut s = held(&SESSION);
     if !ASKED.load(Relaxed) {
-        if s.made.take().is_some() || !s.told.last.is_empty() {
+        let old = s.made.take();
+        if old.is_some() || !s.told.last.is_empty() {
             held(&WAY).let_go();
             (s.refused, s.last) = (None, None);
+            s.room = Room::NEW;
             s.told = Told { last: String::new(), waits: None };
             tracing::info!("neural rendering: switched off");
         }
+        drop(s);
+        drop(old);
         return None;
     }
     let inputs = held(&WAY).ran.take();
@@ -941,20 +1112,34 @@ pub(super) unsafe fn over(
     if s.refused == Some(key) {
         return None;
     }
-    NO_USE.store(false, Relaxed);
     let Some(seen) = seen_as(key.format, key.hdr).filter(|_| desc.SampleDesc.Count == 1) else {
         s.refuse(key, &format!("it does not take a picture of format {}", key.format));
         return None;
     };
-    if guarded() {
-        let there = s.made.is_some();
-        if s.room.lacks(there, super::card::memory_used(), needs(&key), !super::card::short()) {
-            // (Lists on their way keep what they use.)
-            (s.made, s.last) = (None, None);
-            s.say("paused: the card's memory is full; it goes on by itself when there is room", true);
-            return None;
+    let forced_on = forced();
+    let lacks = if guarded() && !forced_on {
+        let memory = super::card::memory_used();
+        let roomy = !super::card::short();
+        let pressure = pressure_guard();
+        let there = if pressure { s.ahead.busy || s.made.as_ref().is_some_and(|made| made.key == key) } else { s.made.is_some() };
+        check_memory(&mut s.room, false, true, pressure, there, memory, needs(&key), roomy)
+    } else {
+        check_memory(&mut s.room, forced_on, false, false, false, None, 0, true)
+    };
+    if lacks {
+        // Lists on their way keep their own Arc. Stop recording new copies
+        // for the duration of the pause, including during a background build.
+        if pressure_guard() && !NO_USE.swap(true, AcqRel) {
+            held(&WAY).let_go();
         }
+        let old = s.made.take();
+        s.last = None;
+        s.say("paused: the card's memory is full; it goes on by itself when there is room", true);
+        drop(s);
+        drop(old);
+        return None;
     }
+    NO_USE.store(false, Release);
     let Some(mut inputs) = inputs else {
         // (A menu, a film, a load; or the engine's own upscaler, which names neither.)
         if s.last.is_some_and(|last| last.elapsed() > IDLE) {
@@ -1029,16 +1214,17 @@ impl Made {
         reset: bool,
     ) -> Result<(), String> {
         let Key { size, work, .. } = self.key;
+        let mut outputs = Outputs::new(list, self.generation);
         let Some([shown, given]) = &self.between else {
             // SAFETY: the caller's.
-            return unsafe { passes(&self.features, list, picture, [&self.out, self.aside.as_ref().unwrap_or(&self.out)], size, inputs, reset) };
+            return unsafe { passes(&self.features, &mut outputs, picture, [&self.out, self.aside.as_ref().unwrap_or(&self.out)], size, inputs, reset) };
         };
         let bridge = bridge(device)?;
         // SAFETY: the caller's; each is turned before it is written and back before it is read.
         unsafe {
-            encode(bridge, list, (picture, seen), shown, self.key, white);
-            passes(&self.features, list, shown, [given, self.aside.as_ref().unwrap_or(given)], work, inputs, reset)?;
-            resolve(bridge, list, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color));
+            encode(bridge, &mut outputs, (picture, seen), shown, self.key, white);
+            passes(&self.features, &mut outputs, shown, [given, self.aside.as_ref().unwrap_or(given)], work, inputs, reset)?;
+            resolve(bridge, &mut outputs, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color));
         }
         Ok(())
     }
@@ -1053,18 +1239,14 @@ fn gives_last(n: usize, of: usize) -> bool {
 /// another texture where there are several.
 ///
 /// # Safety
-/// As for [`Feature::evaluate`]; `last` and `aside` are at home, and are again behind this.
-unsafe fn passes(features: &[Feature], list: &ID3D12GraphicsCommandList7, picture: &ID3D12Resource, [last, aside]: [&ID3D12Resource; 2], size: [u32; 2], inputs: &Inputs, reset: bool) -> Result<(), String> {
+/// As for [`Feature::evaluate`]. Outputs returns the last destination home on the next write or drop.
+unsafe fn passes<'a>(features: &[Feature], outputs: &mut Outputs<'a>, picture: &ID3D12Resource, [last, aside]: [&'a ID3D12Resource; 2], size: [u32; 2], inputs: &Inputs, reset: bool) -> Result<(), String> {
     let mut from = picture;
     for (n, feature) in features.iter().enumerate() {
         let into = if gives_last(n, features.len()) { last } else { aside };
-        // SAFETY: the caller's; each is turned before it is written and back before it is read.
-        unsafe {
-            turn(list, &[into], Lie::Home, Lie::Written);
-            let done = feature.evaluate(list, from, into, size, inputs, reset);
-            turn(list, &[into], Lie::Written, Lie::Home);
-            done?;
-        }
+        outputs.write(into);
+        // SAFETY: write returned the previous output home before it is read.
+        unsafe { feature.evaluate(outputs.list, from, into, size, inputs, reset) }?;
         from = into;
     }
     Ok(())
@@ -1094,12 +1276,10 @@ fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32) -> Consta
 ///
 /// # Safety
 /// An open list; both are at home and live until it has run.
-unsafe fn encode(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&ID3D12Resource, DXGI_FORMAT), shown: &ID3D12Resource, key: Key, white: Option<f32>) {
+unsafe fn encode<'a>(bridge: &Bridge, outputs: &mut Outputs<'a>, picture: (&ID3D12Resource, DXGI_FORMAT), shown: &'a ID3D12Resource, key: Key, white: Option<f32>) {
     // SAFETY: the caller's.
     unsafe {
-        turn(list, &[shown], Lie::Home, Lie::Written);
-        bridge.pass(list, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0));
-        turn(list, &[shown], Lie::Written, Lie::Home);
+        bridge.pass(outputs, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0));
     }
 }
 
@@ -1107,22 +1287,89 @@ unsafe fn encode(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&
 ///
 /// # Safety
 /// As for [`encode`].
-unsafe fn resolve(
+unsafe fn resolve<'a>(
     bridge: &Bridge,
-    list: &ID3D12GraphicsCommandList7,
+    outputs: &mut Outputs<'a>,
     picture: (&ID3D12Resource, DXGI_FORMAT),
     [shown, given]: [&ID3D12Resource; 2],
-    out: &ID3D12Resource,
+    out: &'a ID3D12Resource,
     params: Constants,
 ) {
     // SAFETY: the caller's.
     unsafe {
-        turn(list, &[out], Lie::Home, Lie::Written);
-        bridge.pass(list, &[picture, (shown, PROXY), (given, PROXY)], (out, picture.1), params.size, params);
-        turn(list, &[out], Lie::Written, Lie::Home);
+        bridge.pass(outputs, &[picture, (shown, PROXY), (given, PROXY)], (out, picture.1), params.size, params);
     }
 }
 
 #[cfg(test)]
 #[path = "neural_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn small_cards_ignore_a_blip_and_pause_on_sustained_pressure() {
+        for room in [8 << 30, 10 << 30, 12 << 30] {
+            let mut state = Room::NEW;
+            let tight = Some([room - (256 << 20), room]);
+            assert!(!state.pressure(true, tight, 0, false));
+            assert!(!state.pressure(true, Some([room / 2, room]), 0, true));
+            assert!((1..STRAINED).all(|_| !state.pressure(true, tight, 0, false)));
+            assert!(state.pressure(true, tight, 0, false));
+        }
+        let mut large = Room::NEW;
+        assert!((0..2 * STRAINED).all(|_| !large.pressure(true, Some([(16 << 30) - (256 << 20), 16 << 30]), 0, false)));
+    }
+
+    #[test]
+    fn a_spike_or_repeat_pause_needs_a_full_stable_recovery() {
+        let room = 8 << 30;
+        let good = Some([room - (2 << 30), room]);
+        let mut state = Room::NEW;
+        assert!(state.pressure(true, Some([room - (64 << 20), room]), 0, false));
+        assert!((1..SLOW_FRAMES).all(|_| state.pressure(false, good, 0, true)));
+        assert!(state.pressure(false, good, 0, false), "an allocation just failed");
+        assert!((1..SLOW_FRAMES).all(|_| state.pressure(false, good, 0, true)));
+        assert!(!state.pressure(false, good, 0, true));
+        for _ in 0..STRAINED {
+            state.pressure(true, Some([room - (200 << 20), room]), 0, false);
+        }
+        assert!(state.pause.as_ref().is_some_and(|pause| pause.slow));
+    }
+
+    #[test]
+    fn startup_includes_the_textures_and_spare_before_allocating() {
+        let room = 12 << 30;
+        let need = 512 << 20;
+        let mut state = Room::NEW;
+        assert!(state.pressure(false, Some([room - (1 << 30), room]), need, true));
+        let enough = Some([room - (2 << 30), room]);
+        assert!((1..ROOMY_FRAMES).all(|_| state.pressure(false, enough, need, true)));
+        assert!(!state.pressure(false, enough, need, true));
+    }
+
+    #[test]
+    fn force_on_skips_pressure_and_over_budget_pauses_and_resets_backoff() {
+        let room = 8 << 30;
+        let over = Some([room + FAR_OVER + 1, room]);
+        let mut state = Room::NEW;
+        assert!(check_memory(&mut state, false, true, true, true, over, 512 << 20, false));
+        assert!(state.pause.as_ref().is_some_and(|pause| pause.slow));
+        assert!(check_memory(&mut state, false, true, false, false, over, 512 << 20, false));
+        assert!(!check_memory(&mut state, true, true, true, true, over, 512 << 20, false));
+        assert!(state.pause.is_none() && state.strained == 0 && state.frame == 0 && state.back.is_none());
+        assert!(!check_memory(&mut state, true, true, false, false, over, 512 << 20, false));
+
+        assert!(!super::super::dlss_inputs::nr_force_env(), "test expects LARP_NR_FORCE unset");
+        let before_epoch = EPOCH.load(Relaxed);
+        NO_USE.store(true, Relaxed);
+        ask_force(true);
+        assert!(forced() && !NO_USE.load(Relaxed));
+        assert!(EPOCH.load(Relaxed) > before_epoch);
+        assert!(!beside_unlocked());
+        ask_force(false);
+        assert!(!forced());
+    }
+}

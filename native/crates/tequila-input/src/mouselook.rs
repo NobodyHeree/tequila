@@ -35,6 +35,9 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
+/// Static `.bss` flags byte updated each frame at `+0x073D2B0` from `*CPhotoModeMgr == 2` (bit 5).
+const PHOTO_MODE_FLAGS: usize = 0x0a02_cf1c;
+const PHOTO_MODE_BIT: u8 = 0x20;
 const SYS_PAUSE: usize = 0x0744_6278;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
@@ -139,6 +142,7 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static LOOK_HOOKED: AtomicBool = AtomicBool::new(false);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -191,15 +195,27 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    LOOK_HOOKED.load(Ordering::Acquire)
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`) and its
-/// `NativeAim` not off.
+/// `NativeAim` not off. Always records `base` so `ui_mode()`, `paused()`, and
+/// `menu_or_paused()` remain accurate even when `mnk` is disabled or an external
+/// input mod is loaded.
 ///
 /// # Safety
 /// As [`install`].
 pub(super) unsafe fn install_asked(base: usize) {
+    BASE.store(base, Ordering::Release);
+    if crate::external_input_mod() || crate::gameinput_shim::external_gameinput_hooked() {
+        tracing::info!("mouse aiming: external input mod loaded; skipping LOOK_PULL hook and raw-input thread");
+        return;
+    }
+    // SAFETY: `LOOK_PULL` is inside the mapped title image.
+    if unsafe { *((base + LOOK_PULL) as *const u8) } == 0xE9 {
+        tracing::info!("mouse aiming: LOOK_PULL already hooked (0xE9); skipping Tequila hook and raw-input thread");
+        return;
+    }
     let Some(aim) = crate::mnk::aim_settings() else { return };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
@@ -227,10 +243,10 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
+            LOOK_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
@@ -244,7 +260,7 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
             }
         }
         Err(e) => {
-            BASE.store(0, Ordering::Release);
+            LOOK_HOOKED.store(false, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -267,7 +283,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -309,7 +325,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    // (Through a scope the title may leave them at 1.)
+    let (sx, sy) = (crate::scopelook::scale(zoom(0x30)), crate::scopelook::scale(zoom(0x34)));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let (dx, dy) = take_delta(block as usize, now_ms);
     if let Some(told) = crate::aim::told() {
@@ -542,7 +559,8 @@ unsafe extern "system" fn raw_wndproc(
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
     if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
-        raw_input(lparam);
+        static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        raw_input(lparam, *BATCH.get_or_init(|| batches(std::env::var("LARP_MOUSE_RAW_BATCH").ok().as_deref())));
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -936,7 +954,22 @@ fn register_raw_thread(hwnd: *mut std::ffi::c_void) -> bool {
 /// gathered while captured. Every message goes on to the window.
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
-    GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    if !hwnd.is_null() {
+        GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    }
+    if crate::truekeys() {
+        // Its first versions have the host send the mouse to the game's window; the later ones take it to a thread of their own, from there too.
+        // SAFETY: a plain query.
+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !hwnd.is_null() && foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
+            let already_owned = registered_raw_devices()
+                .is_some_and(|devs| devs.iter().any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x02));
+            if !already_owned {
+                register_raw(hwnd);
+            }
+        }
+        return;
+    }
     if !installed() || hwnd.is_null() || RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -948,7 +981,8 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
         register_raw(hwnd);
     }
     if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
-        raw_input(lparam);
+        // (This queue is the game's too: only what the message is about.)
+        raw_input(lparam, false);
     }
 }
 
@@ -964,46 +998,130 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     }
 }
 
-fn raw_input(lparam: isize) {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-    };
-    let mut buf = [0u64; 8];
-    let mut size = size_of_val(&buf) as u32;
-    // SAFETY: a buffer as large as a mouse's RAWINPUT (48 bytes on x64).
-    let read = unsafe {
-        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
-    };
-    if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
-    }
-    // SAFETY: aligned, and at least the header was read.
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
-    }
-    // SAFETY: a mouse's input.
-    let mouse = unsafe { &raw.data.mouse };
-    // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && !crate::held_out() {
-        if mouse.lLastX != 0 || mouse.lLastY != 0 {
-            crate::vehicle::note_mouse_motion();
-            crate::frame::touched();
+/// What the packets of one wake of the mouse's thread say together. (VK v0.9.2 `mouselook.rs`, GPL-3.0-or-later.)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MouseBatch {
+    dx: i32,
+    dy: i32,
+    /// Any packet moved the mouse, even if together they went nowhere.
+    moved: bool,
+    /// A single packet was large enough to be a hand's and not a desk's knock.
+    hand: bool,
+}
+
+impl MouseBatch {
+    fn add(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
         }
+        self.moved = true;
         // Require at least 4 raw counts in a single packet so nudging the desk
         // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+        self.hand |= dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4;
+        // The sum AtomicPair::add would have come to, packet by packet.
+        self.dx = self.dx.wrapping_add(dx);
+        self.dy = self.dy.wrapping_add(dy);
+    }
+
+    fn apply(self) {
+        if !self.moved || !captured() || crate::held_out() {
+            return;
+        }
+        crate::vehicle::note_mouse_motion();
+        crate::frame::touched();
+        if self.hand {
             crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
-            STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
-        } else {
-            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
-            if let Some(told) = crate::aim::told().filter(|_| captured()) {
-                (told.counts)(mouse.lLastX, mouse.lLastY);
-            }
+            STICK_DELTA.add(self.dx, self.dy);
+            return;
+        }
+        if self.dx == 0 && self.dy == 0 {
+            // Opposing packets still count as recent motion for a slow frame.
+            RAW_DELTA.last_motion_us.store(now_us(), Ordering::Relaxed);
+            return;
+        }
+        RAW_DELTA.add(self.dx, self.dy, now_us());
+        if let Some(told) = crate::aim::told() {
+            (told.counts)(self.dx, self.dy);
         }
     }
+}
+
+/// Adds the record `bytes` begin with, and says how long it is; none: it is not whole. Relative motion only (a tablet's absolute positions are
+/// left out).
+fn add_raw_packet(batch: &mut MouseBatch, bytes: &[u8]) -> Option<usize> {
+    use windows_sys::Win32::UI::Input::{MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RIM_TYPEMOUSE};
+    let header = bytes.get(..size_of::<RAWINPUTHEADER>())?;
+    // SAFETY: a whole header, read unaligned.
+    let header = unsafe { header.as_ptr().cast::<RAWINPUTHEADER>().read_unaligned() };
+    let len = header.dwSize as usize;
+    if len < size_of::<RAWINPUTHEADER>() || len > bytes.len() {
+        return None;
+    }
+    if header.dwType == RIM_TYPEMOUSE {
+        let at = std::mem::offset_of!(RAWINPUT, data);
+        let mouse = bytes[..len].get(at..at + size_of::<RAWMOUSE>())?;
+        // SAFETY: a whole RAWMOUSE, read unaligned.
+        let mouse = unsafe { mouse.as_ptr().cast::<RAWMOUSE>().read_unaligned() };
+        if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+            batch.add(mouse.lLastX, mouse.lLastY);
+        }
+    }
+    Some(len)
+}
+
+/// Adds `count` records, each of which begins at a multiple of eight bytes (`NEXTRAWINPUTBLOCK`).
+fn add_raw_records(batch: &mut MouseBatch, mut bytes: &[u8], count: u32) -> Option<()> {
+    for _ in 0..count {
+        let len = add_raw_packet(batch, bytes)?;
+        bytes = bytes.get(len.next_multiple_of(8)..)?;
+    }
+    Some(())
+}
+
+/// Takes what else waits for this thread. Only for the thread of our own window, whose raw input is all ours; and only so much at a time that the
+/// window's timer has its turn.
+fn drain_raw_buffer(batch: &mut MouseBatch) {
+    use windows_sys::Win32::UI::Input::{GetRawInputBuffer, RAWINPUTHEADER};
+    #[repr(align(8))]
+    struct Buffer([u8; 64 * 48]);
+    let mut buf = Buffer([0; 64 * 48]);
+    for _ in 0..4 {
+        let mut size = buf.0.len() as u32;
+        // SAFETY: aligned room of the size it says.
+        let count = unsafe { GetRawInputBuffer(buf.0.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32) };
+        if count == 0 || count == u32::MAX || add_raw_records(batch, &buf.0, count).is_none() {
+            return;
+        }
+    }
+}
+
+/// `LARP_MOUSE_RAW_BATCH=1`: a mouse that reports 1000 to 8000 times a second wakes its thread once for all that waits, not once for each report.
+fn batches(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Reads the packet of a `WM_INPUT`; `drain`: and those behind it.
+fn raw_input(lparam: isize, drain: bool) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUTHEADER, RID_INPUT};
+    #[repr(align(8))]
+    struct Packet([u8; 64]);
+    let mut buf = Packet([0; 64]);
+    let mut size = buf.0.len() as u32;
+    // SAFETY: a buffer as large as a mouse's RAWINPUT (48 bytes on x64).
+    let read = unsafe {
+        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.0.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+    };
+    let mut batch = MouseBatch::default();
+    // (A failure is u32::MAX, which is no part of the buffer.)
+    if let Some(bytes) = buf.0.get(..read as usize) {
+        let _ = add_raw_packet(&mut batch, bytes);
+    }
+    if drain {
+        drain_raw_buffer(&mut batch);
+    }
+    batch.apply();
 }
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted
@@ -1085,6 +1203,19 @@ pub fn radial_wheel_active() -> bool {
         }
         hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
     }
+}
+
+fn photo_mode_flag(byte: u8) -> bool {
+    byte & PHOTO_MODE_BIT != 0
+}
+
+/// Whether the title's Photo Mode is currently active (`*CPhotoModeMgr == 2`, bit 5 of `+0x0A02CF1C`).
+///
+/// # Safety
+/// `base` is the mapped retail title image.
+pub(crate) unsafe fn photo_mode(base: usize) -> bool {
+    // SAFETY: static `.bss` byte in the mapped image; zero pointer chasing.
+    unsafe { photo_mode_flag(((base + PHOTO_MODE_FLAGS) as *const u8).read_volatile()) }
 }
 
 /// The title is paused, by its own flags or its pause menu, or shows its map, with somebody playing.
@@ -1281,6 +1412,11 @@ pub fn map_zoom_hooked() -> bool {
     MAP_ZOOM_HOOKED.load(Ordering::Relaxed)
 }
 
+/// The map's own cursor helpers are hooked (so the title renders its own map cursor).
+pub fn map_cursor_hooked() -> bool {
+    MAP_HELPERS_OK.load(Ordering::Relaxed)
+}
+
 /// Everything the map can have from the mouse is there.
 #[cfg(test)]
 pub(crate) fn menus_complete() -> bool {
@@ -1381,6 +1517,11 @@ pub fn map_active() -> bool {
             recent,
         )
     }
+}
+
+/// The camera of the title's map while it is open and updating, else 0.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
 }
 
 fn forget_map() {
@@ -1539,7 +1680,7 @@ unsafe fn drag_world_delta(base: usize, cam: u64, step: mm::DragStep) -> Option<
         if to_world(viewport, &pa.0, plane, &mut wa.0) == 0 || to_world(viewport, &pb.0, plane, &mut wb.0) == 0 {
             return None;
         }
-        let k = crate::ways::map_drag() / 2.5;
+        let k = crate::ways::map_drag() / MAP_DRAG_SENS;
         let (dx, dy) = ((wa.0[0] - wb.0[0]) * k, (wa.0[1] - wb.0[1]) * k);
         (dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) && dx.hypot(dy) <= 8_000.0).then_some([dx, dy])
     }
@@ -1565,7 +1706,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let cam = rax;
     // SAFETY: pointers checked before the map's state is read.
     if base == 0 || !ptr_ok(cam) || cam & 0x0f != 0 || !unsafe { map_active_at(base, handler, cam, true) } {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
@@ -1574,7 +1715,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         tracing::info!("menu mouse: the map is open, its cursor follows the mouse");
     }
     if ui_mode() != UiMode::Map {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     // Opening: what is queued waits.
@@ -1584,19 +1725,25 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     }
     let drag = mm::take_drag();
     let wheel = mm::take_zoom_wheel();
-    let follow = mm::map_cursor_active();
-    if !follow && drag.is_none() && wheel == 0 {
+    let moved = mm::take_map_cursor_if_moved();
+    // A PlayStation pad's touchpad (GIN TONIC AMERICA / VODKA 0.9.2): about the middle, where the pad's cursor is.
+    let (touch_drag, touch_zoom) = mm::take_touch();
+    let (drag, wheel, pivot) = if touch_drag.is_some() || touch_zoom != 0 {
+        (touch_drag, touch_zoom, [0.5; 2])
+    } else {
+        (drag, wheel, mm::cursor_norm())
+    };
+    if moved.is_none() && drag.is_none() && wheel == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: handler and camera live on this, the map's, thread; every
         // function called had its prologue checked at install.
         unsafe {
-            if follow && MAP_HELPERS_OK.load(Ordering::Relaxed) {
+            if let Some(norm) = moved && MAP_HELPERS_OK.load(Ordering::Relaxed) {
                 ensure_map_cursor(base, handler);
-                // Not locked onto a blip or pulled toward one while the mouse points.
+                // Not locked onto a blip or pulled toward one while the mouse moves.
                 ((cam + 0x48b) as *mut u8).write(2);
-                let norm = mm::cursor_norm();
                 let set_norm: unsafe extern "C" fn(u64, *const [f32; 2]) =
                     std::mem::transmute(base + MAP_SET_CURSOR_NORM);
                 let set_active: unsafe extern "C" fn(u64, u8) = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
@@ -1638,7 +1785,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 } else {
                     let factor = 1.24_f32.powf((wheel as f32 / 120.0).clamp(-12.0, 12.0));
                     if factor.is_finite() && factor > 0.0 {
-                        let [x, y] = mm::cursor_norm();
+                        let [x, y] = pivot;
                         let pivot = Vec4([x, y, 0.0, 0.0]);
                         let zoom: unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8 =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
@@ -2024,7 +2171,7 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+    use super::{AtomicPair, MouseBatch, MouseOwner, add_raw_packet, add_raw_records, batches, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
 
     #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {
@@ -2202,6 +2349,17 @@ mod tests {
     }
 
 
+    /// A message without a window does not make the raw-input thread forget the
+    /// game's: without it the thread would end for good at the next overlay.
+    #[test]
+    fn a_message_without_a_window_keeps_the_game_window() {
+        use std::sync::atomic::Ordering;
+        let _serial = RAW_INPUT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = super::GAME_WINDOW.swap(0x1234, Ordering::Relaxed);
+        super::window_message(std::ptr::null_mut(), 0, 0);
+        assert_eq!(super::GAME_WINDOW.swap(before, Ordering::Relaxed), 0x1234);
+    }
+
     /// The same with Windows' own registrations and windows.
     #[test]
     fn the_raw_thread_check_waits_for_an_open_window_and_then_takes_the_mouse_back() {
@@ -2298,6 +2456,68 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_comes_to_what_its_packets_do_one_by_one() {
+        let packets = [(1, 0), (0, -1), (0, 0), (2, 1), (-3, 0), (i32::MAX, 0), (5, 0)];
+        let (each, mut batch) = (AtomicPair::new(), MouseBatch::default());
+        for (dx, dy) in packets {
+            each.add(dx, dy);
+            batch.add(dx, dy);
+        }
+        assert_eq!((batch.dx, batch.dy), each.take());
+        assert!(batch.moved && batch.hand);
+
+        // Many small knocks are no hand, however far they go together; and what goes to and fro has moved.
+        let mut knocks = MouseBatch::default();
+        (0..100).for_each(|_| knocks.add(1, 2));
+        assert_eq!(knocks, MouseBatch { dx: 100, dy: 200, moved: true, hand: false });
+        (0..100).for_each(|_| knocks.add(-1, -2));
+        assert_eq!(knocks, MouseBatch { dx: 0, dy: 0, moved: true, hand: false });
+        let mut still = MouseBatch::default();
+        still.add(0, 0);
+        assert_eq!(still, MouseBatch::default());
+        assert_eq!([None, Some(""), Some("0"), Some("1"), Some(" 1 ")].map(batches), [false, false, false, true, true]);
+    }
+
+    /// A mouse's record as Windows lays it out, `size` as its header says.
+    fn record(dx: i32, flags: u16, size: usize) -> [u8; size_of::<windows_sys::Win32::UI::Input::RAWINPUT>()] {
+        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWMOUSE, RIM_TYPEMOUSE};
+        let mut bytes = [0; size_of::<RAWINPUT>()];
+        let data = std::mem::offset_of!(RAWINPUT, data);
+        let mut put = |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+        put(0, &RIM_TYPEMOUSE.to_ne_bytes());
+        put(4, &(size as u32).to_ne_bytes());
+        put(data + std::mem::offset_of!(RAWMOUSE, usFlags), &flags.to_ne_bytes());
+        put(data + std::mem::offset_of!(RAWMOUSE, lLastX), &dx.to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_record_that_is_not_whole_is_not_read() {
+        use windows_sys::Win32::UI::Input::{MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWMOUSE};
+        let len = size_of::<RAWINPUT>();
+        let mut batch = MouseBatch::default();
+        for wrong in [0, size_of::<RAWINPUTHEADER>(), std::mem::offset_of!(RAWINPUT, data) + size_of::<RAWMOUSE>() - 1, len + 1] {
+            assert_eq!(add_raw_packet(&mut batch, &record(4, 0, wrong)), None, "{wrong}");
+        }
+        let whole = record(4, 0, len);
+        assert_eq!([7, len - 1].map(|n| add_raw_packet(&mut batch, &whole[..n])), [None; 2]);
+        assert_eq!(add_raw_packet(&mut batch, &record(4, MOUSE_MOVE_ABSOLUTE, len)), Some(len));
+        assert_eq!(batch, MouseBatch::default(), "nor is a tablet's place a movement");
+        assert_eq!(add_raw_packet(&mut batch, &whole), Some(len));
+        assert_eq!((batch.dx, batch.hand), (4, true));
+    }
+
+    #[test]
+    fn as_many_records_are_read_as_there_are() {
+        let two = record(3, 0, size_of::<windows_sys::Win32::UI::Input::RAWINPUT>()).repeat(2);
+        for (count, said, dx) in [(0, Some(()), 0), (1, Some(()), 3), (2, Some(()), 6), (3, None, 6)] {
+            let mut batch = MouseBatch::default();
+            assert_eq!(add_raw_records(&mut batch, &two, count), said);
+            assert_eq!(batch.dx, dx);
+        }
+    }
+
+    #[test]
     fn atomic_pair_accumulates_and_drains_signed_deltas_without_carry_leak() {
         let pair = AtomicPair::new();
         assert_eq!(pair.take(), (0, 0));
@@ -2362,6 +2582,16 @@ mod tests {
         assert!(!lock.record(us + 3_000, ms, false));
         let (us, ms) = tick(6);
         assert!(!lock.record(us, ms, true));
+    }
+
+    #[test]
+    fn photo_mode_flag_checks_only_bit_five() {
+        use super::photo_mode_flag;
+        assert!(!photo_mode_flag(0x00));
+        assert!(!photo_mode_flag(0x1F));
+        assert!(photo_mode_flag(0x20));
+        assert!(!photo_mode_flag(0xDF));
+        assert!(photo_mode_flag(0xFF));
     }
 
     #[test]

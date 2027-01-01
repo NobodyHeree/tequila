@@ -36,6 +36,7 @@ mod band;
 mod feedback;
 mod feel;
 mod haptics;
+mod impulse;
 pub use haptics::DUALSENSE_MOD;
 pub fn defer_dualsense_haptics_to_mod() {
     haptics::defer_to_mod();
@@ -49,6 +50,81 @@ mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
+
+static TRUEKEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The keyboard and the mouse are TrueKeys' (`why`: how that is known). Ours
+/// are as with `Enabled = 0` in `bindings.ini`, which its own README asks of a
+/// host: no pad made of keys, no native actions, no look, no key caps. Call it
+/// before anything here reads the bindings.
+pub fn yield_to_truekeys(why: &str) {
+    TRUEKEYS.store(true, Ordering::Release);
+    tracing::info!("input: Tequila's own mouse and keyboard are off, TrueKeys has them ({why}); LARP_TRUEKEYS=0 gives them back");
+}
+
+/// Whether [`yield_to_truekeys`] was called.
+pub fn truekeys() -> bool {
+    TRUEKEYS.load(Ordering::Acquire)
+}
+
+/// Says once in the log whether TrueKeys runs: it turns the title's call that
+/// looks up an interface file to itself when it starts (its `glyphs.rs`), which
+/// was before the title's own code.
+fn report_truekeys() {
+    const LOOKUP_CALL: usize = 0x1A3_00B0;
+    const LOOKUP: usize = 0x1A3_0100;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(base) = truekeys().then(crate::runtime::main_image).flatten() else { return };
+    ONCE.call_once(|| {
+        if crate::runtime::image_size(base) < LOOKUP_CALL + 5 {
+            return;
+        }
+        // SAFETY: five bytes of the mapped title's code.
+        let code = unsafe { ((base + LOOKUP_CALL) as *const [u8; 5]).read_unaligned() };
+        if calls_other_than(code, LOOKUP_CALL, LOOKUP) {
+            tracing::info!("TrueKeys: started (its own log is truekeys.log in the game's folder)");
+        } else {
+            tracing::warn!("TrueKeys: it is there but did not start; its truekeys.log may say why. LARP_TRUEKEYS=0 gives the mouse and keyboard back to Tequila");
+        }
+    });
+}
+
+/// Whether `code`, at `site`, is a call of something else than `function`.
+fn calls_other_than(code: [u8; 5], site: usize, function: usize) -> bool {
+    let [0xE8, distance @ ..] = code else { return false };
+    (site + 5).wrapping_add_signed(i32::from_le_bytes(distance) as isize) != function
+}
+
+#[test]
+fn a_call_turned_elsewhere_is_seen() {
+    assert!(!calls_other_than([0xE8, 0x4B, 0, 0, 0], 0x1A3_00B0, 0x1A3_0100));
+    assert!(calls_other_than([0xE8, 0x4B, 0, 0, 0x10], 0x1A3_00B0, 0x1A3_0100));
+    assert!(!calls_other_than([0; 5], 0x1A3_00B0, 0x1A3_0100));
+}
+
+/// TrueKeys has the keyboard and the mouse: ours are as with `Enabled = 0`, and
+/// no bindings file is made for them. In a process of its own, as it stays so.
+#[test]
+fn truekeys_turns_ours_off() {
+    const CHILD: &str = "LARP_TEST_TRUEKEYS";
+    let path = std::env::temp_dir().join(format!("larp-truekeys-{}.ini", std::process::id()));
+    if std::env::var(CHILD).is_err() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_MNK", "1")
+            .env("LARP_MNK_BINDINGS", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(!path.exists());
+        return;
+    }
+    assert!(!truekeys());
+    yield_to_truekeys("a test");
+    assert!(truekeys() && !mnk::enabled() && !mnk::refused());
+    assert!(aim_settings().is_none() && mnk::vehicle_settings().is_none() && mnk::native_action_settings().is_none());
+}
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -338,6 +414,42 @@ pub fn install_dualsense_triggers() {
     }
 }
 
+/// Has the motors in an Xbox pad's triggers follow the player's vehicle, as in
+/// the native version (`LARP_IMPULSE_TRIGGERS=0`: off). Call once every other
+/// hook and mod is in: a mod may have the script update already.
+///
+/// # Safety
+/// `base` is the mapped title image, and no title thread runs yet.
+pub unsafe fn install_impulse_triggers(blake3_hex: &str, base: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { impulse::install(blake3_hex, base) };
+}
+
+/// The game's window is in front and our menu does not have the pads.
+fn pads_are_the_games() -> bool {
+    host::focused() && !mnk::MENU_OPEN.load(Ordering::Acquire)
+}
+
+/// Whether the only pad is an Xbox one in the first place, and the motors asked
+/// for go to it: then its triggers' motors can be ours.
+fn lone_xbox_pad(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS], targets: &[MotorTarget]) -> bool {
+    pads.iter().map(Option::is_some).eq((0..PADS).map(|slot| slot == 0))
+        && !ps_slots[0]
+        && targets.contains(&MotorTarget::Host(0))
+}
+
+#[test]
+fn only_a_lone_xbox_pad_that_gets_the_motors_has_its_triggers_turned() {
+    let pads = |there: &[usize]| std::array::from_fn(|slot| there.contains(&slot).then(PadState::default));
+    let (none, host) = ([false; PADS], [MotorTarget::Host(0)]);
+    assert!(lone_xbox_pad(&pads(&[0]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[1]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[0, 1]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[0]), &std::array::from_fn(|slot| slot == 0), &host), "a PlayStation pad");
+    assert!(!lone_xbox_pad(&pads(&[0]), &none, &[MotorTarget::Hid(7)]), "a DualSense is played with");
+}
+
 /// Stops rumble and releases DualSense adaptive triggers on all open
 /// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
 pub fn stop_playstation_rumble() -> bool {
@@ -356,6 +468,7 @@ pub fn stop_playstation_rumble() -> bool {
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        impulse::stop();
         sdl::shutdown();
         xbox_led::shutdown();
         haptics::stop();
@@ -645,8 +758,8 @@ fn alert_key_waits_for_the_settings_menu() {
     // F10 open: F11 is the menu's (its key rebinding hears it), never
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
-    // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3]
+    // Tab eight times to Controls, then move to the first binding and press Enter.
+    for vk in [0x09; 8]
         .into_iter()
         .chain([0x28; 10 + PadControl::ALL.len()])
         .chain([0x0d])
@@ -853,13 +966,17 @@ fn solo_view_replays_but_never_crosses_a_disconnect() {
     assert_eq!(sample(4, 950_000, MENU), (false, MENU));
 }
 
+/// F7, or what the player made it.
+fn is_first_person(key: &KeyState) -> bool {
+    mnk::own_key_held(mnk::Own::FirstPerson, &[key.virtual_key])
+}
+
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 10] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -883,6 +1000,10 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // The open menu's keys are those without an F.
+    if keys.iter().any(|k| is_first_person(k) && (!mnk::menu_open() || matches!(k.virtual_key, 0x70..=0x7B))) {
+        held |= menu::FIRST_PERSON;
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -1080,7 +1201,7 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) {
-    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    keys.retain(|key| !is_first_person(key) && !mnk::closing_key(key.virtual_key, closing));
     if back != 0 && back & !closing == 0 {
         pad.buttons &= !B;
     }
@@ -2419,6 +2540,7 @@ impl Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
+        impulse::start();
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
         let mut chords = pad_chord_enabled(std::env::var("LARP_OVERLAY_PAD_CHORD").ok().as_deref())
@@ -2456,6 +2578,10 @@ impl Hub {
     ) {
         let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
         accent.tick(wanted);
+        if let Some(output) = impulse::handover() {
+            lock(&self.rumbler)(0, output);
+            impulse::handed_over();
+        }
         let send = wanted.needs_send(last, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
@@ -2472,6 +2598,7 @@ impl Hub {
             current,
             send.then_some(wanted),
             |target, output| match target {
+                MotorTarget::Host(0) if impulse::grip(output) => {}
                 MotorTarget::Host(slot) => rumbler(slot, output),
                 MotorTarget::Hid(id) => playstation::rumble(id, output),
             },
@@ -2510,7 +2637,7 @@ impl Hub {
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
-        {
+        let lone_xbox = {
             let mut targets = lock(&self.motor_targets);
             if mode == playstation::Mode::Native {
                 let was_native = matches!(targets.first(), Some(MotorTarget::Hid(_)));
@@ -2520,7 +2647,8 @@ impl Hub {
                 }
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
-        }
+            lone_xbox_pad(&pads, &ps_slots, &targets)
+        };
         let activity = host_activity(&pads, &ps_slots);
         let physical_zero = pads[0];
         pads[0] = scripted;
@@ -2547,6 +2675,7 @@ impl Hub {
             Default::default()
         };
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        impulse::pads(lone_xbox, pad.right_trigger, pad.left_trigger);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -2598,27 +2727,29 @@ impl State {
         // the layer compiles pipelines, even on the last poll of the hold.
         let holding = larp_gpu::pipeline::holding_input();
         let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
-        let keys = if mnk::refused() { Vec::new() } else { keys };
+        let refused = mnk::refused();
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
         let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
-            _ if holding => (PadState::default(), false),
+            _ if holding || refused => (PadState::default(), false),
             Some(sample) => (sample.pad, sample.retain_taps),
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad.pressed() && ((!refused && !keys.is_empty()) || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         // Compare the title's keys after F10 and pipeline filtering, before
         // storing this poll. A retained virtual pad tap is not a new key.
-        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
-            Some(Value::Keys(keys)) => keys.as_slice(),
-            _ => &[],
-        };
-        menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+        if !refused {
+            let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+                Some(Value::Keys(keys)) => keys.as_slice(),
+                _ => &[],
+            };
+            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode, mnk::only_button);
+        }
         let typed = self.taps.poll(typed, retain_taps, now);
         // The pads' presses too: none fits between two of the title's reads
         // unseen. Not while the menu or a pipeline hold has them.
@@ -2698,6 +2829,7 @@ type Out = *mut *const c_void;
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::debug!("GameInputCreate: called");
+    report_truekeys();
     larp_gpu::on_window_input(mnk::window_message);
     if out.is_null() {
         return E_INVALIDARG;
@@ -3591,7 +3723,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -3616,9 +3748,11 @@ pub(super) fn extended_scan_code(vk: u8, raw_scan: u32) -> u32 {
     }
 }
 
-/// `LARP_MNK=0`: neither the keyboard nor the keys that stand in for a pad reach the title.
+/// `LARP_MNK=0`: raw keyboard readings still reach GameInput consumers (e.g.
+/// `jf-pc-native-controls`), while keyboard-to-pad fallback and `LastInput::KeyboardMouse`
+/// are suppressed.
 #[test]
-fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
+fn raw_keys_reach_gameinput_without_pad_mapping_when_mnk_is_off() {
     // The switch is read once: a child of its own.
     const CHILD: &str = "LARP_TEST_MNK_OFF";
     if std::env::var(CHILD).is_err() {
@@ -3632,6 +3766,7 @@ fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
         assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
         return;
     }
+    LAST_INPUT.store(0, Ordering::Relaxed);
     let w = || vec![KeyState { virtual_key: b'W', ..Default::default() }];
     assert_ne!(fallback(&w()), PadState::default());
     let hub = Hub::new(Box::new(host::Host::default()));
@@ -3639,7 +3774,8 @@ fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
     state.poll(&hub.devices, PadState::default(), w());
     let last = |slot: usize| state.slots[slot].history.back().map(|r| &r.value);
     assert!(matches!(last(PAD), Some(Value::Pad(p)) if *p == PadState::default()));
-    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if k.is_empty()));
+    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if *k == w()));
+    assert_ne!(last_input(), Some(LastInput::KeyboardMouse));
 }
 
 #[cfg(test)]

@@ -1,5 +1,10 @@
 //! The memory of structures and its books, sizes, and the programs that unpack geometry against what a processor makes of the same bytes.
 //! (Builds and what rays hit: `structures_tests.rs`.)
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{ThreadId, current};
+
+use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+
 use super::*;
 use crate::render::testgpu::{Gpu, committed};
 
@@ -7,6 +12,199 @@ fn rays() -> Option<(Gpu, Rays)> {
     let gpu = Gpu::get()?;
     let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap()).expect("structures for rays");
     Some((gpu, rays))
+}
+
+#[test]
+fn structures_compaction_and_retired_scratch_stay_bounded_for_a_long_session() {
+    let Some((gpu, r)) = rays() else { return };
+    let frames = super::super::field::FRAMES;
+    let (structures, pool) = (r.structures.bytes(), r.pool.bytes());
+    let scratch = own_buffer(&gpu.device, 4096).unwrap();
+    let built = Built { flags: ALLOW_COMPACTION, sum: 1, small: false };
+    // Model counted ends, including stretches with no allocations. The GPU build and
+    // queue ordering themselves are exercised by the recorder and submission suites.
+    for frame in 0..100_000 {
+        if frame % 10 == 0 {
+            let (a, b) = (r.take(4096).unwrap(), r.take(2048).unwrap());
+            assert_ne!(r.built(a, built, 256, false), NOWHERE);
+            r.made_small(a, b);
+            assert!(r.given_back(a, "source") && r.given_back(b, "compacted"));
+        }
+        r.no_longer(scratch.clone());
+        r.frame();
+        let retired = r.old.lock().unwrap().len() as u64;
+        assert_eq!(retired, (frame + 1).min(frames - 1));
+        assert!(r.structures.bytes().0 <= structures.0 + 6144);
+        assert!(r.pool.bytes().0 <= pool.0 + 256);
+    }
+    for _ in 0..frames {
+        r.frame();
+    }
+    assert!(r.old.lock().unwrap().is_empty());
+    assert_eq!((r.structures.bytes(), r.pool.bytes()), (structures, pool));
+    assert_eq!(r.counts.taken.load(Relaxed), r.counts.given_back.load(Relaxed));
+    assert!(gpu.complaints().is_empty());
+}
+
+type Old = Mutex<Vec<(u64, ID3D12Resource)>>;
+
+/// Who is told when the card's object itself goes: on which thread, and whether the books of old buffers (if given) were free then.
+struct Watch {
+    send: Sender<(ThreadId, bool)>,
+    old: Option<*const Old>,
+}
+
+/// A buffer as big as builds use, that the card has worked with, and whose end is told.
+fn watched(gpu: &Gpu, send: &Sender<(ThreadId, bool)>, old: Option<&Old>) -> ID3D12Resource {
+    unsafe extern "system" fn gone(data: *mut std::ffi::c_void) {
+        // SAFETY: the one call owns the box; whoever gave the books keeps them in place until the buffer is gone.
+        let (watch, free) = unsafe {
+            let watch = Box::from_raw(data.cast::<Watch>());
+            let free = watch.old.is_none_or(|old| (*old).try_lock().is_ok());
+            (watch, free)
+        };
+        let _ = watch.send.send((current().id(), free));
+    }
+    let buffer = own_buffer(&gpu.device, 4 << 20).unwrap();
+    gpu.write_buffer(&buffer, 0, &[7; 256]);
+    let data = Box::into_raw(Box::new(Watch { send: send.clone(), old: old.map(std::ptr::from_ref) }));
+    // SAFETY: the buffer is alive, and the box is the callback's from here on.
+    unsafe { buffer.cast::<ID3DDestructionNotifier>().unwrap().RegisterDestructionCallback(Some(gone), data.cast()) }.expect("its end can be watched");
+    buffer
+}
+
+fn rays_that_drop(async_drop: bool) -> Option<(Gpu, Rays)> {
+    let gpu = Gpu::get()?;
+    if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
+        gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer");
+    }
+    let mapper = Mapper::new(&gpu.device).unwrap();
+    let r = Rays::on_a_card(&gpu.device, &mapper, crate::render::card::rays_of(&gpu.device), None, async_drop).expect("structures for rays");
+    assert_eq!(drop_thread(&r).is_some(), async_drop);
+    Some((gpu, r))
+}
+
+fn drop_thread(r: &Rays) -> Option<&std::thread::Thread> {
+    r.reaper.as_ref().map(|reaper| reaper.thread()).or_else(|| r.drops.as_ref().map(|d| d.worker.thread()))
+}
+
+#[test]
+fn old_buffers_go_on_a_thread_of_their_own_once_no_list_uses_them() {
+    let Some((gpu, r)) = rays_that_drop(true) else { return };
+    let worker = drop_thread(&r).unwrap();
+    assert_eq!(worker.name(), Some(if Reaper::enabled() { "pc-d3d12-drop" } else { "pc-rays-drop" }));
+    let worker = worker.id();
+    let (send, seen) = channel();
+    (0..4).for_each(|_| r.no_longer(watched(&gpu, &send, None)));
+    (1..super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.old.lock().unwrap().len(), 4);
+    assert!(seen.try_recv().is_err(), "lists may still use them");
+    r.frame();
+    assert!(r.old.lock().unwrap().is_empty());
+    for _ in 0..4 {
+        let (thread, _) = seen.recv_timeout(std::time::Duration::from_secs(30)).expect("freed without anybody waiting for it");
+        assert_eq!(thread, worker);
+    }
+    assert_ne!(worker, current().id());
+    drop(r);
+    assert!(seen.try_recv().is_err());
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn reaper_retries_a_full_queue_without_releasing_scratch_on_the_frame() {
+    let Some((gpu, mut r)) = rays_that_drop(false) else { return };
+    let (reaper, open) = crate::render::reaper::tests::blocked();
+    r.reaper = Some(reaper.clone());
+    let (send, seen) = channel();
+    r.no_longer(watched(&gpu, &send, None));
+    drop(send);
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert!(seen.try_recv().is_err());
+    open.send(()).unwrap();
+    reaper.flush();
+    r.frame();
+    drop(r);
+    assert_eq!(seen.try_recv().unwrap(), (reaper.thread().id(), true));
+    assert_eq!(seen.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    assert!(gpu.complaints().is_empty());
+}
+
+#[test]
+fn without_the_thread_old_buffers_go_at_the_frames_end_with_their_books_unlocked() {
+    let Some((gpu, r)) = rays_that_drop(false) else { return };
+    let (send, seen) = channel();
+    (0..4).for_each(|_| r.no_longer(watched(&gpu, &send, Some(&r.old))));
+    (1..super::super::field::FRAMES).for_each(|_| r.frame());
+    assert!(seen.try_recv().is_err(), "lists may still use them");
+    r.frame();
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [(current().id(), true); 4]);
+    assert!(r.old.lock().unwrap().is_empty());
+    drop(r);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn the_variable_says_where_old_buffers_go() {
+    let Some((_gpu, r)) = rays() else { return };
+    assert_eq!(drop_thread(&r).is_some(), crate::render::dlss_inputs::says("LARP_PC_RAYS_ASYNC_DROP"));
+}
+
+/// What was handed to the thread and what still waits for its frame are both gone when the books are.
+#[test]
+fn no_old_buffer_outlives_the_books() {
+    for async_drop in [true, false] {
+        let Some((gpu, r)) = rays_that_drop(async_drop) else { return };
+        let here = current().id();
+        let there = drop_thread(&r).map_or(here, |worker| worker.id());
+        let (send, seen) = channel();
+        // Three batches that are done with, in frames behind each other, and two buffers that are not.
+        for _ in 0..3 {
+            (0..2).for_each(|_| r.no_longer(watched(&gpu, &send, None)));
+            r.frame();
+        }
+        (1..super::super::field::FRAMES).for_each(|_| r.frame());
+        (0..2).for_each(|_| r.no_longer(watched(&gpu, &send, None)));
+        drop(r);
+        // (Every buffer alive holds a sender: the channel is closed only when all are gone.)
+        drop(send);
+        let all: Vec<_> = seen.try_iter().map(|(thread, _)| thread).collect();
+        assert_eq!(all, [there, there, there, there, there, there, here, here]);
+        assert_eq!(seen.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected), "a buffer is still alive");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn what_the_thread_has_no_room_for_is_freed_at_once() {
+    struct Thing {
+        number: usize,
+        gone: Sender<(usize, ThreadId)>,
+        /// Goes no further until this says so.
+        gate: Option<Receiver<()>>,
+    }
+    impl Drop for Thing {
+        fn drop(&mut self) {
+            let _ = self.gone.send((self.number, current().id()));
+            if let Some(gate) = self.gate.take() {
+                let _ = gate.recv();
+            }
+        }
+    }
+    let (gone, seen) = channel();
+    let (open, gate) = channel();
+    let drops = Drops::new().expect("a thread");
+    let (worker, here) = (drops.worker.thread().id(), current().id());
+    drops.release(vec![Thing { number: 0, gone: gone.clone(), gate: Some(gate) }]);
+    // The thread stands in the first one's end; the queue behind it is empty.
+    assert_eq!(seen.recv().unwrap(), (0, worker));
+    for number in 1..=DROPS_WAITING + 2 {
+        drops.release(vec![Thing { number, gone: gone.clone(), gate: None }]);
+    }
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [(DROPS_WAITING + 1, here), (DROPS_WAITING + 2, here)]);
+    open.send(()).unwrap();
+    drops.finish();
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), (1..=DROPS_WAITING).map(|n| (n, worker)).collect::<Vec<_>>());
 }
 
 #[test]
@@ -29,7 +227,9 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(stretch), None);
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
+    assert!(r.whereabouts(stretch + 8192 + 128).ends_with("128 bytes into one of 256") && r.whereabouts(stretch + 65536 - 256).contains("dealt out to nobody"));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
+    assert!(r.whereabouts(stretch + 8192).contains("dealt out to nobody"));
     assert_eq!(r.at(stretch + 8192), None);
     assert!(r.piece(stretch + 8192, 512));
     assert!(!r.given_back(stretch, ""), "its first piece");
@@ -65,6 +265,48 @@ fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
     assert_eq!([r.room_for(1000, true), r.room_for(1000, false)], [Some(1000); 2], "structures of instances have a size");
 }
 
+/// Recorders and the engine's other threads change the books at once: every place in the pool has one owner, and all of it comes back.
+#[test]
+fn places_beside_a_structure_are_not_lost_between_threads() {
+    let Some((gpu, r)) = rays() else { return };
+    let quiet = r.pool.bytes().0;
+    let is = Built { flags: ALLOW_UPDATE, sum: 7, small: false };
+    let shared = r.take(4096).unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..4u64 {
+            let r = &r;
+            scope.spawn(move || {
+                for i in 0..200 {
+                    // One structure for all of them, that needs another size each time; and one of its own that comes and goes.
+                    r.built(shared, is, 1000 << ((i + n) % 5), false);
+                    let own = r.take(512).unwrap();
+                    let place = r.built(own, is, 5000, i % 2 == 0);
+                    assert_eq!(r.beside(own), Some(u64::from(place)));
+                    assert!(r.given_back(own, ""));
+                    assert_eq!(r.built(own, is, 5000, false), NOWHERE, "nobody's: nothing is kept for it");
+                }
+            });
+        }
+    });
+    assert!(r.given_back(shared, ""));
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.pool.bytes().0, quiet);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn lent_lists_come_back_empty_and_bounded() {
+    thread_local!(static LIST: Cell<Vec<u32>> = const { Cell::new(Vec::new()) });
+    let first = lend(&LIST, true, |v| {
+        v.extend([1, 2, 3]);
+        v.as_ptr()
+    });
+    lend(&LIST, true, |v| assert!(v.is_empty() && v.as_ptr() == first));
+    lend(&LIST, false, |v| assert_eq!(v.capacity(), 0));
+    lend(&LIST, true, |v| v.reserve(4 * LENT));
+    lend(&LIST, true, |v| assert_eq!(v.capacity(), 0, "a big one is not kept"));
+}
+
 /// The API's description of a geometry of triangles with the engine's formats in it.
 pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, corners_at: u64, stride: u64) -> Geometry {
     let both = |a: [u32; 2]| u64::from(a[0]) | u64::from(a[1]) << 32;
@@ -92,6 +334,57 @@ fn what_is_kept_beside_a_structure_follows_it() {
     r.given_back(b, "");
     assert_eq!(place(b), NOWHERE);
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+}
+
+#[test]
+fn cached_unpacked_ibs_reuse_and_follow_compaction() {
+    let Some((gpu, r)) = rays() else { return };
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let key = (0x1000, 32, 64, false);
+    let list_a = super::super::listing::number();
+    let list_b = super::super::listing::number();
+    let list_c = super::super::listing::number();
+
+    // Initial build on list_a: allocates and reports cache miss.
+    let (va0, hit0) = r.cached_ib(a, 0, key, 256, false, list_a).unwrap();
+    assert!(!hit0);
+    // Same open list_a sees its own earlier unpack as a hit.
+    assert_eq!(r.cached_ib(a, 0, key, 256, true, list_a), Some((va0, true)));
+    // A different list_b before list_a has been handed over must miss (list_a may never run or run later).
+    let (va_b, hit_b) = r.cached_ib(a, 0, key, 256, true, list_b).unwrap();
+    assert!(!hit_b && va_b != va0);
+
+    // Once list_b is handed over, a subsequent list_c hits without re-allocating.
+    ran(list_b);
+    assert_eq!(r.cached_ib(a, 0, key, 256, true, list_c), Some((va_b, true)));
+
+    // Changed key: misses and allocates a fresh slot on list_c.
+    let key2 = (0x2000, 32, 64, true);
+    let (va2, hit2) = r.cached_ib(a, 0, key2, 256, true, list_c).unwrap();
+    assert!(!hit2 && va2 != va_b);
+
+    // Compaction moves cached entries to the compacted destination, keeping readiness tied to list_c.
+    let is = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 9, small: false };
+    r.built(a, is, 0, false);
+    r.set_update_scratch(a, 512);
+    r.made_small(a, b);
+    assert_eq!(r.update_scratch(b), 512);
+    ran(list_c);
+    let list_d = super::super::listing::number();
+    assert_eq!(r.cached_ib(b, 0, key2, 256, true, list_d), Some((va2, true)));
+
+    // Clearing drops the cached entry; a subsequent lookup misses.
+    r.clear_cached_ibs(b);
+    let (_, hit_after_clear) = r.cached_ib(b, 0, key2, 256, true, list_d).unwrap();
+    assert!(!hit_after_clear);
+
+    // Giving back releases cached memory after the frame delay.
+    assert!(r.given_back(a, "") && r.given_back(b, ""));
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.ib_cache.bytes().0, 0);
+
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
 #[test]
@@ -127,6 +420,29 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert!(sum(plain, 1) != sum(moved, 1) && sum(plain, 1) != sum(plain, 5));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn hook_and_recorder_share_only_the_devices_exact_prebuild_answers() {
+    let Some((gpu, r)) = rays() else { return };
+    if !r.on() {
+        return;
+    }
+    let tri = triangles([PACKED, SMALL], [300, 200], 0x10, 0x20, 8);
+    for count in [1, 32, 40, 256, 257] {
+        let geometry = vec![tri; count];
+        let of = Inputs::new(BOTTOM, ALLOW_UPDATE | FAST_TRACE, count as u32, geometry.as_ptr() as u64);
+        let want = r.raw_sizes(&of, &geometry);
+        let before = r.counts.asked.load(Relaxed);
+        // SAFETY: the local description and array stay alive for the hook.
+        assert_eq!(unsafe { r.sizes_of(std::ptr::from_ref(&of) as usize) }, want);
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(r.sizes(&of, &geometry), want));
+        });
+        let cached = rt_v2() && structures_opt() && count <= 256;
+        assert_eq!(r.counts.asked.load(Relaxed) - before, if cached { 1 } else { 2 });
+    }
+    assert!(gpu.complaints().is_empty());
 }
 
 /// Numbers that look like chance and are the same every time.
@@ -262,7 +578,7 @@ fn small_corners_come_out_where_they_were() {
 fn a_card_without_rays_has_room_for_what_nobody_builds() {
     let Some(gpu) = Gpu::get() else { return };
     for tier in [0, D3D12_RAYTRACING_TIER_1_0.0] {
-        let r = Rays::on_a_card(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), tier, None).expect("the books of it");
+        let r = Rays::on_a_card(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), tier, None, false).expect("the books of it");
         assert!(!r.on(), "tier {tier}");
         assert!(r.nothing % ALIGN == 0 && r.least > 0 && r.nothing != 0);
         let at = r.take(1000).unwrap();

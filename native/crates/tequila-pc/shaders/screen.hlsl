@@ -21,18 +21,22 @@ cbuffer C : register(b0) {
     float by;
     // How much of the height is black, from above and from below, beside the interface.
     float beside;
-    // How much lighter its dark parts get, on an ordinary screen (from Darner's planes.rs, GPL-3.0-or-later).
+    // How much lighter its dark parts get: on an ordinary screen from Darner's planes.rs (GPL-3.0-or-later), on one in HDR as `lifted` has it.
     float lift;
     // On an ordinary screen: how many nits of a picture made for one in HDR are its white.
     float ordinary;
-    // On a screen in HDR, for an interface laid over the picture as light (`IN_LIGHT`): how bright its white is (nits).
+    // On a screen in HDR, for an interface in RENODX mode or laid over the picture as light: how bright its white is (nits).
     float shines;
     // Darner b71ed85 (GPL-3.0-or-later). Scene only, in the output's colour space.
     float3 tint;
+    // The brightest the screen gets, in nits. For RENODX.
+    float peak_nits;
+    // Where the radar and what belongs to it are in the interface, from and to, as parts of its width (`Wanted::across`).
+    float2 across;
 };
 SamplerState stretch : register(s0);
 
-static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32;
+static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32, RENODX = 64, LUT_GRADED = 128;
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float2(i & 1, i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -76,11 +80,11 @@ float4 back(float4 c) {
     return float4(pow(saturate(l), 1.0 / 2.2) * covers, covers);
 }
 
-// The radar and what belongs to it lie in this corner of the interface: left of the one, below the other.
-static const float2 CORNER = float2(0.2, 0.76);
+// The radar and what belongs to it lie below this in the interface.
+static const float BELOW = 0.76;
 
 bool in_corner(float2 p) {
-    return p.x >= 0.0 && p.x < CORNER.x && p.y > CORNER.y;
+    return p.x >= across.x && p.x < across.y && p.y > BELOW;
 }
 
 // The interface at a place of the picture (0 to 1).
@@ -93,7 +97,7 @@ float4 interface_at(Texture2D<float4> laid, float2 p) {
         if (in_corner(own))
             c = 0.0;
         float2 by = 1.0 / float2(fit * radar, radar);
-        float2 from = float2((p.x - edge) * by.x, 1.0 - (1.0 - p.y) * by.y);
+        float2 from = float2(across.x + (p.x - edge - across.x * fit) * by.x, 1.0 - (1.0 - p.y) * by.y);
         if (in_corner(from)) {
             // (Smaller than it was drawn: a texel for each quarter of the pixel.)
             float2 q = 0.25 * by / size;
@@ -126,6 +130,19 @@ float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
     return bright ? pq(sum) : pow(sum, 1.0 / 2.2);
 }
 
+// Apply the shared PhotopicDRT adapter before the game interface is composited.
+#include "../../../../shaders/reno4/shared.hlsli"
+
+// The dark parts of a picture for a screen in HDR, lighter: its light is multiplied, by up to four times below half a nit and by less and less up to
+// `LIT` nits, from where on it stays to the bit. So black stays black, colours keep their hue, and neither white nor the highlights move.
+static const float LIT = 40.0;
+
+float3 lifted(float3 c) {
+    float3 nits = nits_of(c);
+    float y = dot(nits, float3(0.2627, 0.6780, 0.0593));
+    return y > 0.0 && y < LIT ? pq(nits * (1.0 + 10.0 * lift * (1.0 - smoothstep(-1.0, log2(LIT), log2(y))))) : c;
+}
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
@@ -139,10 +156,14 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     float3 more = times * tint;
     if (any(more != 1.0))
         c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * more) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * more), 1.0 / 2.2);
-    if (lift > 0.0 && !(white > 0.0)) {
+    if (lift > 0.0 && white > 0.0) {
+        c.rgb = lifted(c.rgb);
+    } else if (lift > 0.0) {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c.rgb += lift * dark * dark;
     }
+    if ((what & (RENODX | LUT_GRADED)) == RENODX && white > 0.0)
+        c.rgb = pq(tq_reno4(nits_of(c.rgb), float3(0.2627, 0.6780, 0.0593), white, peak_nits));
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)
@@ -156,7 +177,7 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
             return float4(c.rgb, 1.0);
         }
         if (what & OVER_IS_PLAIN)
-            i = brought(i, white);
+            i = brought(i, (what & RENODX) ? shines : white);
         if (what & OVER_IS_BRIGHT)
             i = back(i);
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;

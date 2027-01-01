@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-use super::passes::{Is, Pass, plain, texture, turn};
+use super::passes::{Is, Pass, plain, texture, turn_batch, turn_pair};
+#[cfg(test)]
+use super::passes::turn;
 use super::textures::Tex;
 
 /// How strong if nothing is said.
@@ -58,7 +61,8 @@ const PROGRAMS: [&[u8]; 7] = [
     include_bytes!("../../shaders/rcas_hdr_tile.dxbc"),
 ];
 
-/// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).
+/// HDR RCAS shares full-precision taps. Even lanes outside a partial 8x8 tile load clamped
+/// neighbours and reach the group barrier before returning. SDR, CAS and NIS keep their programs.
 const TILE: usize = 6;
 
 fn which(kind: Kind, hdr: bool, tile: bool) -> usize {
@@ -67,7 +71,7 @@ fn which(kind: Kind, hdr: bool, tile: bool) -> usize {
 
 fn tiled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SHARPEN_RCAS_TILE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_SHARPEN_RCAS_TILE") && super::dlss_inputs::says("LARP_SHARPEN_RCAS_TILE"))
 }
 
 /// What the programs take: the size and the strength, NIS a good deal more ([`of_nis`]).
@@ -132,29 +136,91 @@ unsafe impl Send for All {}
 
 static ALL: Mutex<Option<All>> = Mutex::new(None);
 
+/// The settings of a sharpening pass.
+#[derive(Clone, Copy)]
+struct Choice {
+    kind: Kind,
+    strength: f32,
+    hdr: bool,
+    program: usize,
+}
+
+impl Choice {
+    fn now(hdr: bool) -> Self {
+        let kind = Kind::now();
+        Self { kind, strength: strength(), hdr, program: which(kind, hdr, tiled()) }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn new_pass(device: &ID3D12Device, choice: Choice) -> Result<Pass, String> {
+    #[cfg(test)]
+    if FAIL_NEXT_PASS.replace(false) {
+        return Err("injected sharpening pass failure".into());
+    }
+    Pass::shared(device, PROGRAMS[choice.program], constants(choice.kind, choice.strength, [1, 1], choice.hdr).len() as u32, 1, 1)
+}
+
+/// A guaranteed pass, and the destination/settings it was prepared for. The pass stays in All for the session.
+pub(super) struct Prepared {
+    pub(super) texture: ID3D12Resource,
+    choice: Choice,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+}
+
 /// Where a picture of `size` for `out` is to be made first, at home; none: it is made in its place, and not sharpened.
-pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Option<ID3D12Resource> {
+pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2], hdr: bool) -> Option<Prepared> {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
-    let wanted = strength() > 0.0 && !all.broken;
-    let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
-    if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
-        all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture)));
-    }
-    if wanted && all.between.is_none() {
-        match texture(device, size, format) {
-            Ok(texture) => all.between = Some(Between { texture, size, format: format.0 }),
-            Err(why) => all.fails(&why),
-        }
-    }
-    all.between.as_ref().map(|b| b.texture.clone())
+    all.between(device, plain(DXGI_FORMAT(out.format as i32)), size, Choice::now(hdr))
 }
 
 impl All {
+    fn between(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, size: [u32; 2], choice: Choice) -> Option<Prepared> {
+        self.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+        // Do not redirect the upscaler unless the selected program can actually write the real output.
+        if choice.strength > 0.0 && !self.broken && self.passes[choice.program].is_none() {
+            match new_pass(device, choice) {
+                Ok(pass) => self.passes[choice.program] = Some(pass),
+                Err(why) => self.fails(&why),
+            }
+        }
+        let wanted = choice.strength > 0.0 && !self.broken;
+        if self.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
+            self.left.extend(self.between.take().map(|b| (Instant::now(), b.texture)));
+        }
+        if wanted && self.between.is_none() {
+            match texture(device, size, format) {
+                Ok(texture) => self.between = Some(Between { texture, size, format: format.0 }),
+                Err(why) => self.fails(&why),
+            }
+        }
+        self.between.as_ref().map(|b| Prepared { texture: b.texture.clone(), choice, size, format })
+    }
+
     fn fails(&mut self, why: &str) {
         self.broken = true;
         tracing::warn!("sharpening: none from now on: {why}");
+    }
+
+    fn sharpen(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, prepared: &Prepared, out: &ID3D12Resource) {
+        // The settings may have changed (or another program failed) while the upscaler recorded.
+        let Choice { kind, strength, hdr, program: which } = prepared.choice;
+        let (from, size, format) = (&prepared.texture, prepared.size, prepared.format);
+        let constants = constants(kind, strength, size, hdr);
+        let pass = self.passes[which].as_mut().expect("the prepared sharpening pass");
+        turn_batch(list, &[(from, Is::Written, Is::Read)]);
+        pass.run(device, list, &constants, &[Some((from, format))], &[(out, format)], size.map(|s| s.div_ceil(block(kind))));
+        if self.said.replace(which) != Some(which) {
+            let of = if hdr { "light" } else { "colours" };
+            tracing::info!("sharpening: {} at {:.1} on a picture of {of}, {}x{}", format!("{kind:?}").to_uppercase(), strength, size[0], size[1]);
+        }
+        turn_batch(list, &[(from, Is::Read, Is::Home), (out, Is::Written, Is::Home)]);
     }
 }
 
@@ -162,39 +228,74 @@ impl All {
 pub(super) fn ahead(device: &ID3D12Device, hdr: bool) {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    let kind = Kind::now();
-    let which = which(kind, hdr, tiled());
-    if strength() > 0.0 && all.passes[which].is_none() {
+    let choice = Choice::now(hdr);
+    if choice.strength > 0.0 && all.passes[choice.program].is_none() {
         // (If it fails, the first picture says so.)
-        all.passes[which] = Pass::new(device, PROGRAMS[which], constants(kind, strength(), [1, 1], hdr).len() as u32, 1, 1).ok();
+        all.passes[choice.program] = new_pass(device, choice).ok();
     }
 }
 
-/// Sharpens what [`between`] gave out, which shaders have just written, into `out`, which they write next. It is at home afterwards.
-pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, out: &Tex, size: [u32; 2], hdr: bool) {
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_default();
-    let kind = Kind::now();
-    let which = which(kind, hdr, tiled());
-    let constants = constants(kind, strength(), size, hdr);
-    turn(list, from, Is::Written, Is::Read);
-    if all.passes[which].is_none() {
-        match Pass::new(device, PROGRAMS[which], constants.len() as u32, 1, 1) {
-            Ok(pass) => all.passes[which] = Some(pass),
-            Err(why) => all.fails(&why),
-        }
+/// Return both written targets home. Only a successful intermediate picture needs the prepared pass.
+fn finish_with(list: &ID3D12GraphicsCommandList7, between: Option<&Prepared>, out: &ID3D12Resource, success: bool, sharpen: impl FnOnce(&Prepared)) {
+    if let Some(prepared) = between.filter(|_| success) {
+        sharpen(prepared);
+    } else {
+        turn_pair(list, [Some(out), between.map(|p| &p.texture)], Is::Written, Is::Home);
     }
-    if let Some(pass) = &mut all.passes[which] {
-        let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
-        pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], size.map(|s| s.div_ceil(block(kind))));
-        if all.said.replace(which) != Some(which) {
-            let of = if hdr { "light" } else { "colours" };
-            tracing::info!("sharpening: {} at {:.1} on a picture of {of}, {}x{}", format!("{kind:?}").to_uppercase(), strength(), size[0], size[1]);
-        }
-    }
-    turn(list, from, Is::Read, Is::Home);
 }
 
+/// Sharpen a successful intermediate result and return both targets home, including on failure.
+pub(super) fn finish(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, between: Option<&Prepared>, out: &Tex, success: bool) {
+    finish_with(list, between, &out.resource, success, |prepared| {
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        all.get_or_insert_default().sharpen(device, list, prepared, &out.resource);
+    });
+}
 #[cfg(test)]
 #[path = "sharpen_tests.rs"]
 mod tests;
+
+#[test]
+fn tiled_hdr_matches_every_channel_at_partial_tiles_and_clamped_edges() {
+    use super::testgpu::{Gpu, committed};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    let Some(gpu) = Gpu::get() else { return };
+    let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let (extent, pitch) = ([32, 19], 256);
+    let len = u64::from(pitch * extent[1]);
+    let buffer = || committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_FLAG_NONE);
+    let (upload, back) = (buffer(), buffer());
+    let mut seed = 0x287a_80d5u32;
+    let bytes: Vec<_> = (0..len / 2).flat_map(|i| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let v = match i % 37 {
+            0 => 0x7e00, 1 => 0x7c00, 2 => 0xbc00, 3 => 0x7bff,
+            _ => ((seed >> 16) % 0x5000) as u16,
+        };
+        v.to_le_bytes()
+    }).collect();
+    gpu.write_buffer(&upload, 0, &bytes);
+    let from = texture(&gpu.device, extent, format).unwrap();
+    gpu.copy_rows(&from, &upload, format, extent, pitch, true);
+    let mut programs = [1, TILE].map(|n| (Pass::shared(&gpu.device, PROGRAMS[n], 4, 1, 1).unwrap(), texture(&gpu.device, extent, format).unwrap()));
+    for size in [[1, 1], [7, 9], [17, 15], [31, 19], [32, 16], extent] {
+        for strength in [0.2, 0.5, 1.0] {
+            let [plain, tiled] = programs.each_mut().map(|(pass, to)| {
+                gpu.run(|list| {
+                    turn_batch(list, &[(&from, Is::Home, Is::Read), (to, Is::Home, Is::Written)]);
+                    pass.run(&gpu.device, list, &constants(Kind::Rcas, strength, size, true), &[Some((&from, format))], &[(to, format)], size.map(|s| s.div_ceil(8)));
+                    turn_batch(list, &[(&from, Is::Read, Is::Home), (to, Is::Written, Is::Home)]);
+                });
+                gpu.copy_rows(to, &back, format, extent, pitch, false);
+                gpu.read_buffer(&back, 0, len)
+            });
+            for y in 0..size[1] {
+                let row = (y * pitch) as usize..(y * pitch + 8 * size[0]) as usize;
+                assert_eq!(plain[row.clone()], tiled[row], "{size:?} strength={strength} row={y}");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{said:?}");
+}

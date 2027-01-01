@@ -6,6 +6,10 @@
 //! Tequila's hooks (immediately before the title's main thread starts).
 //! `LARP_NO_MODS=1` turns mod loading off.
 //!
+//! A mod that waits for the title image to be loaded is deferred like the
+//! others and told of the mapped image once it has loaded (`title_watch`):
+//! Windows reports a library's load only to callbacks registered before it.
+//!
 //! Ported from LarpCity's `apps/larp/src/mods.rs` (deferred loading adapted
 //! from `larp-more-better`). The folder is managed with `larp-modman`
 //! (`tequila-mods`, the launcher): `load-order.txt` in a mods folder sets the
@@ -24,6 +28,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod title_watch;
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -52,6 +59,13 @@ const EARLY_PROXIES: &[&str] = &[
     "nvngx_dlss.dll",
     "nvngx_dlssd.dll",
     "nvngx_dlssg.dll",
+    "native_input.dll",
+    "truekeys.dll",
+    "truekey.dll",
+    "truekeys.asi",
+    "truekey.asi",
+    "native-truekeys.dll",
+    "native_truekeys.dll",
 ];
 
 /// What happened to one mod file during loading.
@@ -79,6 +93,16 @@ enum ModEvent {
 enum DeferredEntry {
     Library(PathBuf),
     Host { dll: PathBuf, asis: Vec<PathBuf> },
+}
+
+impl DeferredEntry {
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        let (first, plugins) = match self {
+            Self::Library(path) => (path, &[][..]),
+            Self::Host { dll, asis } => (dll, asis.as_slice()),
+        };
+        std::iter::once(first).chain(plugins).map(PathBuf::as_path)
+    }
 }
 
 /// Everything discovered in the configured mods folders before loading.
@@ -109,16 +133,34 @@ impl DeferredMods {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case(file_name))
         };
-        self.entries.iter().any(|entry| match entry {
-            DeferredEntry::Library(path) => matches(path),
-            DeferredEntry::Host { dll, asis } => matches(dll) || asis.iter().any(|p| matches(p)),
-        })
+        self.entries.iter().flat_map(DeferredEntry::paths).any(matches)
     }
 
     /// Loads all deferred mods and plugin hosts, then reports disabled mods
-    /// and the combined startup summary.
-    pub fn load(self) {
-        load_deferred_with(self, load_library, |event| {
+    /// and the combined startup summary. A mod that waits for the title's load
+    /// is told of the image mapped from the file `image`, `size` bytes at
+    /// `base`.
+    pub fn load(self, image: &Path, base: usize, size: u32) {
+        #[cfg(windows)]
+        let load = {
+            let title = title_watch::TitleImage { path: image, base, size };
+            let enabled = title_watch::enabled();
+            move |path: &Path| {
+                let watch = title_watch::before(path, enabled);
+                let loaded = load_library(path);
+                if let Some(watch) = watch {
+                    // SAFETY: the caller's mapped image; a loaded mod stays loaded.
+                    unsafe { watch.after(path, loaded.is_ok(), title) };
+                }
+                loaded
+            }
+        };
+        #[cfg(not(windows))]
+        let load = {
+            let _ = (image, base, size);
+            load_library
+        };
+        load_deferred_with(self, load, |event| {
             if let ModEvent::Loaded(ref path) = event {
                 notify_dualsense_mod(path);
             }
@@ -211,7 +253,7 @@ fn is_early_proxy(path: &Path) -> bool {
 }
 
 /// Splits `folders` (each one's load order and its `.dll` and `.asi` files, in
-/// search order) into early proxy DLLs and deferred native mods/plugin hosts.
+/// search order) into early proxy libraries and deferred native mods/plugin hosts.
 /// Deduplicates filenames case-insensitively across folders, preserving load
 /// order within each folder. In a folder with a plugin host (`vicehook.dll`),
 /// sibling `.asi` files are attached to that host entry.
@@ -459,19 +501,31 @@ pub fn load_early() -> DeferredMods {
         report(ModEvent::Off(marker));
         return DeferredMods::default();
     }
+    let mut loaded = Vec::new();
     let (early_loaded, early_failed) = load_early_list(plan.early, load_library, |event| {
         if let ModEvent::Loaded(ref path) = event {
+            loaded.extend(path.file_name().map(|name| name.to_owned()));
             notify_dualsense_mod(path);
         }
         report(event);
     });
     let has_mods = early_loaded > 0 || !plan.deferred.is_empty();
     if has_mods {
+        // Deferred libraries and their plugins have not run yet. Distinguish
+        // them from successfully loaded proxies and omit failed proxies.
+        let scheduled: Vec<_> = plan.deferred.iter().flat_map(DeferredEntry::paths).filter_map(Path::file_name).collect();
+        let keep = std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok();
         let off = quiet_job_hooks(
             |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()),
-            std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok().as_deref(),
+            keep.as_deref(),
             std::env::var("LARP_MODS_DISABLE_JOB_HOOKS").ok().as_deref(),
         );
+        if !off.is_empty() {
+            tracing::info!(loaded = ?loaded, scheduled = ?scheduled, disabled = ?off,
+                "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
+        } else if keep.as_deref().is_some_and(asks_on) {
+            tracing::info!(loaded = ?loaded, scheduled = ?scheduled, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        }
         for key in off {
             // SAFETY: Windows guards its environment block; the switches are
             // read later, when the title's hooks are placed.
@@ -546,7 +600,6 @@ fn quiet_job_hooks(
     only: Option<&str>,
 ) -> Vec<&'static str> {
     if keep.is_some_and(asks_on) {
-        tracing::info!("mods: job-system hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
         return Vec::new();
     }
     let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
@@ -573,14 +626,8 @@ fn quiet_job_hooks(
         .collect();
     let kept: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(|key| !off.contains(key)).collect();
     if named.is_some() {
-        tracing::info!(off = ?off, kept = ?kept, "mods: job-system hooks off as named (LARP_MODS_DISABLE_JOB_HOOKS)");
         eprintln!("mods: job-system CPU hooks off while mods are loaded: {off:?} (LARP_MODS_DISABLE_JOB_HOOKS).");
     } else if !off.is_empty() {
-        tracing::info!(
-            off = ?off,
-            kept = ?kept,
-            "mods: job-system hooks off, they clash with ASI mods (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them)"
-        );
         eprintln!("mods: job-system CPU hooks are off while mods are loaded (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them).");
         if !kept.is_empty() {
             eprintln!("mods: job-system CPU hooks kept as set: {kept:?}.");
@@ -633,7 +680,8 @@ fn report(event: ModEvent) {
 mod tests {
     use super::{
         DeferredEntry, DeferredMods, JOB_HOOK_PARENTS, JOB_HOOKS, ModEvent, error_meaning,
-        load_deferred_with, load_early_list, named_job_hooks, plan_folders, plan_from,
+        load_deferred_with, load_early_list, named_job_hooks,
+        plan_folders, plan_from,
         quiet_job_hooks,
     };
     use std::path::{Path, PathBuf};
@@ -896,5 +944,47 @@ mod tests {
             assert!(error_meaning(code).is_some());
         }
         assert_eq!(error_meaning(5), None);
+    }
+
+    #[test]
+    fn a_mod_that_waits_for_the_title_image_is_deferred_like_the_others() {
+        let temp = Temp::new("watch");
+        let text = "LdrRegisterDllNotification larp-image-";
+        let watcher = temp.write("mods/watcher.dll", text);
+        let asi = temp.write("mods/watcher.asi", text);
+        let (early, deferred) = plan_folders(vec![(Vec::new(), vec![asi.clone(), watcher.clone()])]);
+        assert!(early.is_empty());
+        assert_eq!(deferred, vec![DeferredEntry::Library(asi), DeferredEntry::Library(watcher)]);
+    }
+
+    #[test]
+    fn input_mods_are_classified_as_early_proxies() {
+        let folders = vec![(
+            Vec::new(),
+            vec![
+                "m/native_input.dll".into(),
+                "m/TrueKeys.dll".into(),
+                "m/truekey.dll".into(),
+                "m/truekeys.asi".into(),
+                "m/TrueKey.ASI".into(),
+                "m/Native-TrueKeys.dll".into(),
+                "m/native_truekeys.dll".into(),
+                "m/other.dll".into(),
+            ],
+        )];
+        let (early, deferred) = plan_folders(folders);
+        assert_eq!(
+            early,
+            vec![
+                PathBuf::from("m/Native-TrueKeys.dll"),
+                PathBuf::from("m/TrueKey.ASI"),
+                PathBuf::from("m/TrueKeys.dll"),
+                PathBuf::from("m/native_input.dll"),
+                PathBuf::from("m/native_truekeys.dll"),
+                PathBuf::from("m/truekey.dll"),
+                PathBuf::from("m/truekeys.asi"),
+            ]
+        );
+        assert_eq!(deferred, vec![DeferredEntry::Library("m/other.dll".into())]);
     }
 }

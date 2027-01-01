@@ -20,7 +20,7 @@
 //! Ported from Darner's `trainer.rs`, there from others (credited in NOTICE.md, GPL-3.0-or-later): the options, the script
 //! functions each one calls and their arguments, the flags and values used.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1323,9 +1323,53 @@ fn held_controls_tick() {
     }
 }
 
+/// `IsCutscenePlaying` asks this first: the title's table of a cutscene's states, made the first time one of its scripts asks and gone again when a save is
+/// loaded. While there is none, the function makes it for the script that runs. After the update none runs, and it reads address 0x248.
+const CUTSCENE_STATES: usize = 0x1d7_b380;
+/// How it begins: six pushes, `sub rsp, 0x68`, `cmp qword [rip + the table's pointer], 0`, `mov al, 1`.
+const CUTSCENE_STATES_BEGINS: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x68];
+
+/// Where the table's pointer is in the image, by the code that looks at it; `None` where that is not the code known.
+fn cutscene_states_at(code: &[u8], rva: usize) -> Option<usize> {
+    let rest = code.strip_prefix(&CUTSCENE_STATES_BEGINS)?.strip_prefix(&[0x48, 0x83, 0x3d])?;
+    let far = i32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+    if rest.get(4..7)? != [0, 0xb0, 1] {
+        return None;
+    }
+    (rva + CUTSCENE_STATES_BEGINS.len() + 8).checked_add_signed(far as isize)
+}
+
+/// Whether the title has its table of a cutscene's states: without it none plays, and it must not be asked.
+fn cutscenes_set_up() -> bool {
+    static AT: OnceLock<Option<usize>> = OnceLock::new();
+    let base = scripthook::base();
+    if base == 0 {
+        return false;
+    }
+    let at = AT.get_or_init(|| {
+        let size = scripthook::image_size(base);
+        let there = |rva: usize, len: usize| rva.checked_add(len).is_some_and(|end| end <= size);
+        if !there(CUTSCENE_STATES, 32) {
+            return None;
+        }
+        // SAFETY: inside the mapped image.
+        let code = unsafe { std::slice::from_raw_parts((base + CUTSCENE_STATES) as *const u8, 32) };
+        let at = cutscene_states_at(code, CUTSCENE_STATES).filter(|&at| at % 8 == 0 && there(at, 8));
+        if at.is_none() {
+            tracing::warn!("whether a cutscene plays is not asked: the title's code for it is not the one known");
+        }
+        at
+    });
+    // SAFETY: an aligned pointer in the mapped image's data, which the title writes too.
+    at.is_some_and(|at| unsafe { &*((base + at) as *const AtomicUsize) }.load(Ordering::Acquire) != 0)
+}
+
 /// Calls `n` if it matched.
 fn call(n: N, args: &[u64]) -> Option<[u64; 4]> {
     if !MATCHED[n as usize].load(Ordering::Relaxed) {
+        return None;
+    }
+    if matches!(n, N::IsCutscenePlaying) && !cutscenes_set_up() {
         return None;
     }
     // SAFETY: only from `tick`, on the script thread after its update, and the
@@ -1410,6 +1454,30 @@ pub(crate) fn interface_hidden() -> bool {
     INTERFACE_HIDDEN.load(Ordering::Relaxed)
 }
 
+/// The player, the gameplay camera and the clock for the view's log; `None` in menus and while loading.
+fn view_sample() -> Option<crate::engine::view_log::Sample> {
+    if truthy(call(N::IsScreenFadedOut, &[])) {
+        return None;
+    }
+    let ped = call(N::PlayerPedId, &[]).map(|r| [r[0], r[1]]).filter(|p| *p != [0, 0])?;
+    let at = |r: Option<[u64; 4]>| r.map(|r| to_v3(&r)).filter(|v| *v != [0.0; 3] && v.iter().all(|c| c.is_finite()));
+    let mut feet = at(ent(N::GetEntityCoords, ped, &[0]))?;
+    feet[2] -= crate::scene::PLAYER_MIDDLE;
+    let camera = at(call(N::GetGameplayCamCoord, &[]))?;
+    // Pitch, roll and heading, in radians.
+    let turn = call(N::GetGameplayCamRot, &[2]).map(|r| to_v3(&r).map(f32::to_degrees))?;
+    let hours = u32::try_from(call(N::GetClockHours, &[])?[0] as i32).ok().filter(|h| *h < 24)?;
+    let minutes = u32::try_from(call(N::GetClockMinutes, &[])?[0] as i32).ok().filter(|m| *m < 60)?;
+    Some(crate::engine::view_log::Sample {
+        feet,
+        camera,
+        pitch: turn[0],
+        heading: turn[2],
+        clock: (hours, minutes),
+        weather: call(N::WeatherNow, &[]).map_or(0, |r| r[0] as u32),
+    })
+}
+
 /// After each script update (`crate::scripthook`): the switches and the
 /// actions asked for.
 pub(crate) fn tick() {
@@ -1419,6 +1487,7 @@ pub(crate) fn tick() {
     cutscene_poll();
     // Keys bound to game actions: input, not a trainer option (Don't tempt me keeps them).
     held_controls_tick();
+    crate::engine::view_log::tick(view_sample);
     // Another worker thread runs the update now: its turn (asked actions wait for the next).
     let mut guard = match THREAD.try_lock() {
         Ok(g) => g,
@@ -2225,9 +2294,11 @@ enum N {
     SetVehicleIsStolen,
     SetVehicleHasBeenOwnedByPlayer,
     SetVehicleInfluencesWantedLevel,
+    GetClockHours,
+    GetClockMinutes,
 }
 
-const COUNT: usize = 164;
+const COUNT: usize = 166;
 
 /// Each [`N`]'s RVA in 1.0.2.1 and the hash its guard names, in [`N`]'s order.
 const TABLE: [Native; COUNT] = [
@@ -2395,6 +2466,8 @@ const TABLE: [Native; COUNT] = [
     Native { rva: 0x4a93af0, hash: 0x200da36593cd037e }, // SetVehicleIsStolen
     Native { rva: 0x4a935a0, hash: 0x12c6863a44a5c057 }, // SetVehicleHasBeenOwnedByPlayer
     Native { rva: 0x4a93970, hash: 0x02afe25d3e7bd0bf }, // SetVehicleInfluencesWantedLevel
+    Native { rva: 0x3cd0e10, hash: 0x3d4e6e6637d30df7 }, // GetClockHours
+    Native { rva: 0x3cd0e60, hash: 0x47dc2440b1e9ddce }, // GetClockMinutes
 ];
 
 
@@ -2674,7 +2747,7 @@ mod tests {
     #[test]
     fn script_functions_are_distinct_and_match_the_impulse_ones() {
         assert_eq!(TABLE.len(), COUNT);
-        assert_eq!(N::SetVehicleInfluencesWantedLevel as usize, COUNT - 1);
+        assert_eq!(N::GetClockMinutes as usize, COUNT - 1);
         for (i, a) in TABLE.iter().enumerate() {
             for b in &TABLE[i + 1..] {
                 assert_ne!(a.rva, b.rva);
@@ -2683,6 +2756,21 @@ mod tests {
         }
         assert_eq!(TABLE[N::PlayerPedId as usize], Native { rva: 0x450_4480, hash: 0x6471_f11f_f69d_8a77 });
         assert_eq!(TABLE[N::GetVehiclePedIsUsing as usize], Native { rva: 0x4bf_5050, hash: 0xe5d1_5782_9f6b_52fe });
+    }
+
+    /// The first bytes of `CUTSCENE_STATES` in build 1.0.2.1.
+    #[test]
+    fn a_cutscene_is_only_asked_about_where_its_states_are_known() {
+        let code = [
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x68, 0x48, 0x83, 0x3d, 0x4c, 0x17, 0xc7, 0x08, 0x00, 0xb0, 0x01, 0x0f, 0x85,
+        ];
+        assert_eq!(cutscene_states_at(&code, CUTSCENE_STATES), Some(0xa9e_cae0));
+        for changed in [0, 11, 14, 19, 21] {
+            let mut other = code;
+            other[changed] ^= 0x10;
+            assert_eq!(cutscene_states_at(&other, CUTSCENE_STATES), None, "byte {changed}");
+        }
+        assert_eq!(cutscene_states_at(&code[..18], CUTSCENE_STATES), None);
     }
 
     #[test]

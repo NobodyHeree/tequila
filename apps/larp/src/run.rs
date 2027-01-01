@@ -57,19 +57,18 @@ fn title_optimizations_default_on_for_bit_exact_levers_and_respect_opt_outs() {
 }
 
 // VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
-// bypasses the LLVM profile runtime's normal exit handler.
-#[cfg(feature = "pgo-flush")]
+// bypasses the LLVM profile runtime's normal exit handler. In every build, as
+// `larp_core::pgo` explains: an ordinary one leaves at the first line.
 fn start_pgo_flusher() {
-    unsafe extern "C" {
-        fn __llvm_profile_write_file() -> i32;
+    if larp_core::pgo::write_profile().is_none() {
+        return;
     }
     let started = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
         let _policy = larp_core::thread_policy::apply_background_thread("pgo-flush");
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: -Cprofile-generate links the matching LLVM profile runtime.
-            let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed LLVM profile data");
+            let rc = larp_core::pgo::write_profile();
+            tracing::info!(?rc, "pgo: flushed LLVM profile data");
         }
     });
     if let Err(error) = started {
@@ -149,6 +148,7 @@ pub fn run(
     // The image takes its place first: the libraries that come with the
     // device would take addresses and TLS indices before it.
     let mapped = larp_loader::map(&prepared, &images)?;
+    let image_file = images.join(prepared.file_name());
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -182,7 +182,13 @@ pub fn run(
         // SAFETY: load finished TLS redirection and clzero patching. This
         // thread exclusively owns the mapped image until the hooks below.
         unsafe { larp_ultrawide::apply_now(image.base()) }.context("applying ultrawide patches")?;
-        larp_ultrawide::settle();
+        if larp_ultrawide::settle()
+            && hash.as_str() == larp_wide::PROGRAM
+            && let Some(target) = crate::mods::ultrawide_target()
+        {
+            // SAFETY: as above, and the patches for this picture are in.
+            unsafe { crate::wide_interface::install(image.base(), target.output, target.ui) };
+        }
     }
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -239,7 +245,8 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let black_movies = larp_hle::modules::bink::BlackMovies { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&black_movies, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -272,6 +279,20 @@ pub fn run(
         }
         SleepInhibitGuard
     };
+    // TrueKeys is one of the title's DLLs here, so it is there only if the
+    // loader it stands in for has brought the renamed original along.
+    match larp_modman::truekeys::asked() {
+        Some(true) => larp_hle::modules::gameinput::yield_to_truekeys("LARP_TRUEKEYS=1"),
+        asked if dlls.iter().any(|(name, _)| name == larp_modman::truekeys::ORIGINAL)
+            && larp_modman::truekeys::stand_in(title_dir).is_some() =>
+        {
+            tracing::info!("TrueKeys: found in the game's folder and mapped with the title's DLLs");
+            if asked.is_none() {
+                larp_hle::modules::gameinput::yield_to_truekeys("found in the game's folder");
+            }
+        }
+        _ => {}
+    }
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
@@ -317,6 +338,8 @@ pub fn run(
                         use larp_hle::modules::gameinput::LastInput;
                         match larp_hle::modules::gameinput::last_input() {
                             None => at_start,
+                            // (TrueKeys puts its own key caps in the title's pictures.)
+                            Some(LastInput::KeyboardMouse) if larp_hle::modules::gameinput::truekeys() => None,
                             Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
                             Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
                             Some(LastInput::Pad) => None,
@@ -381,10 +404,15 @@ pub fn run(
     // A script that asks a field of no object goes on instead of ending the title.
     if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|v| v.trim() == "0") {
         tracing::info!("script guard: off (LARP_SCRIPT_GUARD=0)");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
     } else {
-        tracing::info!("script guard: not for this build of the title");
+        if larp_loader::enable_script_guard(&hash, image.base()) {
+            tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
+        } else {
+            tracing::info!("script guard: not for this build of the title");
+        }
+        if larp_loader::enable_script_list_guard(&hash, image.base()) {
+            tracing::info!("script missing-list guard on");
+        }
     }
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -395,6 +423,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::csm_tuning::install(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.
@@ -426,6 +455,8 @@ pub fn run(
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::viewwatch::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::exit_game::install(&hash, image.base()) };
     // RT Ultra (larp-more-better v0.6.3): always-on Q3 ray-tracing guards plus the opt-in
     // `LARP_RT_ULTRA`/`LARP_RT_EXPERIMENTAL` tuning. It writes retail-build globals, so only the
     // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
@@ -447,6 +478,7 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     larp_hle::modules::achievements::install_for(&hash, image.base());
@@ -489,17 +521,30 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::color_filter::install(&hash, image.base()) };
     crate::hooks::aim_vignette(&hash, image.base());
+    // SAFETY: this image is mapped for the original hash, before any title thread starts.
+    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // The streets' globe lamps light the road from afar as well (`LARP_STREET_LAMPS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::street_lamps::install(&hash, image.base()) };
     // The ripples and foam of small waters against their turn of every frame
     // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The waves of shallow water at one speed at any frame rate (`LARP_WATER_STEP`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::water_step::install(&hash, image.base()) };
     crate::hooks::mip_counts(&hash, image.base());
+    // Saves wait as long for memory at 240 fps as at 30 (`LARP_BUFFER_DEADLINE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::buffer_deadline::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
@@ -525,7 +570,10 @@ pub fn run(
     // Title image mapping, TLS rewrites, import binding, and all Tequila hooks
     // are complete while no title thread runs yet. Load deferred native mods
     // and plugin hosts now so they see the final image without racing hooks.
-    deferred_mods.load();
+    deferred_mods.load(&image_file, image.base(), image.info().size_of_image);
+    // After the mods: one may have the title's script update already.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modules::gameinput::install_impulse_triggers(&hash, image.base()) };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -548,7 +596,6 @@ fn before_the_device(temp: &Path) {
     if larp_core::thread_policy::soft_background_enabled() {
         larp_gpu::on_background_thread(background_worker);
     }
-    #[cfg(feature = "pgo-flush")]
     start_pgo_flusher();
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.

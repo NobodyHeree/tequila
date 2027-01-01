@@ -9,9 +9,12 @@
 //! wins over it.
 mod controller;
 mod file;
+mod foreign;
 mod held;
 mod late;
+pub(crate) mod pad_menu;
 mod shape;
+pub(crate) mod sound;
 
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
@@ -37,16 +40,19 @@ struct Opt {
     running: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
+    /// A texture distance or an upscaler's render scale between the menu's steps, until the player picks a step or resets it.
+    between: Option<f64>,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
 }
 
 impl Opt {
     fn value(&self) -> Option<f64> {
-        self.env.or_else(|| self.running.map(|i| self.def.choices[i].value))
+        self.env.or(self.between).or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
     fn select(&mut self, pick: Option<usize>) -> bool {
+        self.between = None;
         self.pick = pick;
         if matches!(when_of(self.def), When::Start(_)) {
             return false;
@@ -57,6 +63,9 @@ impl Opt {
 
     /// A value as the file would have it.
     fn text(&self, v: f64) -> String {
+        if sound::is(self.def) {
+            return (v as usize).checked_sub(1).and_then(sound::label).map_or_else(|| "default".into(), |(name, _)| name);
+        }
         if self.def.target == Target::MipBias && v == larp_game::settings::MIP_ZERO {
             return "0".into();
         }
@@ -81,7 +90,12 @@ pub(crate) fn when_of(def: &Setting) -> When {
 
 /// Why a change of a setting that counts at once otherwise waits for the next start in this run.
 pub(crate) fn held_until_start(key: &str) -> Option<&'static str> {
-    if key == "async_compute_enabled" { held::async_waits() } else { None }
+    match key {
+        "async_compute_enabled" => held::async_waits(),
+        // (An interface as wide as the picture is laid out by it. One of 16:9 has only its radar moved, at once.)
+        "hud_placement" if engine::wide::plane().is_some() => Some("the interface is laid out for one place, before the game begins"),
+        _ => None,
+    }
 }
 
 struct State {
@@ -105,20 +119,42 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 // ---- The file and the environment ---------------------------------------------------------------------------------------------------------
 
+/// The value of `hdr` that a word means, in the file and in `LARP_HDR` alike.
+fn hdr_mode(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" | "hdr10" => Some(1.0),
+        "2" | "renodx" => Some(2.0),
+        _ => None,
+    }
+}
+
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.is_default_value(text) {
         return Some(None);
     }
+    if sound::is(of) {
+        return sound::place(of, text).map(Some);
+    }
     if of.target == Target::Ours(Ours::PadFirstPerson) {
         return tequila_input::pad_camera::Bind::parse(text).map(|bind| Some(usize::from(bind.choice())));
     }
+    if of.target == Target::Hdr {
+        return hdr_mode(text).map(|n| Some(n as usize));
+    }
+    if of.target == Target::HdrUiNits {
+        let n = text.parse::<f64>().ok().filter(|v| v.is_finite())?.clamp(48.0, 500.0);
+        return of.choices.iter().enumerate().min_by(|(_, a), (_, b)| (a.value - n).abs().total_cmp(&(b.value - n).abs())).map(|(i, _)| Some(i));
+    }
+    let text = if of.target == Target::NrStyle && text.trim().eq_ignore_ascii_case("style 3") { "3" } else { text };
+    let text = if of.target == Target::NrPreset { larp_game::settings::nr_preset_number(text) } else { text };
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
             Target::Warmth => part(text, -1.0, 1.0)?,
             Target::Darkening if text.parse() == Ok(-1.0) => -1.0,
-            Target::Darkening | Target::NrColorTone => part(text, 0.0, 1.0)?,
+            Target::Darkening | Target::NrColorTone | Target::NrLevel(_) => part(text, 0.0, 1.0)?,
             _ => text.parse::<f64>().ok()?,
         };
         of.choices.iter().position(|c| (c.value - n).abs() < 1e-4)
@@ -162,6 +198,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
                 _ => 0.0,
             }),
         },
+        Target::Hdr => hdr_mode(text),
         // (Any rate, not only those of the menus.)
         Target::UpscalerScale => text.parse().ok().filter(|n| (0.33..=1.0).contains(n)),
         // (A percentage may stand there without its sign.)
@@ -170,11 +207,15 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             _ => part(text, 0.75, 2.0),
         },
         Target::PanelOpacity => part(text, 0.2, 1.0),
+        Target::ColorFilter => part(text, 0.0, 1.0),
         Target::Warmth => part(text, -1.0, 1.0),
         Target::Darkening if word == "custom" || text.parse() == Ok(-1.0) => Some(-1.0),
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
+        Target::Reno4(field) => larp_game::settings::reno4_env(field, text),
+        Target::HdrUiNits => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(48.0, 500.0)),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
+        Target::RayReconstruction | Target::NeuralRendering if matches!(word.as_str(), "2" | "force" | "force on") => Some(2.0),
         // (Only its own words: `raw` names another mode, which is not here.)
         Target::BeerRr => match word.as_str() {
             "0" | "off" => Some(0.0),
@@ -198,6 +239,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
+        // (Any whole percent, also without the sign.)
+        Target::Ours(Ours::AudioVolume) => text.trim_end_matches('%').trim_end().parse::<u8>().ok().filter(|&v| v <= 100).map(f64::from),
+        Target::Ours(Ours::AudioCores) if word == "auto" => Some(0.0),
         // larp-gpu's framewarp::parse_reach_env, shared by the panel and renderer.
         Target::FrameWarpReach => text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| f64::from(v.clamp(0.5, 15.0))),
         // Tequila's larp-hle::settings::env_value: these names are not boolean switches.
@@ -217,6 +261,18 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
+        // (As the overlay itself reads it: what is no other word is all of it.)
+        Target::OverlayMode => match word.as_str() {
+            "off" | "false" | "no" => Some(0.0),
+            "mini" => Some(1.0),
+            "small" | "simple" => Some(2.0),
+            _ => Some(3.0),
+        },
+        Target::OverlayKey | Target::FirstPersonKey => match word.as_str() {
+            "0" | "none" => Some(0.0),
+            _ => choice(of, text).flatten().map(|i| of.choices[i].value),
+        },
+        Target::OutputSize { .. } => larp_game::settings::output_choice(text).map(|(w, h)| size(w, h)),
         Target::DisplayMode => match word.as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => Some(1.0),
@@ -231,9 +287,38 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     }
 }
 
+/// Use the same environment name at startup and when F1 shows what fixed a row.
+fn variable_for(name: &'static str, set: impl Fn(&str) -> bool) -> &'static str {
+    let fallback = match name {
+        "LARP_DLSS_RR_PRESET" => "LARP_RR_PRESET",
+        "LARP_FOG_FILTER" => "DARNER_FOG_FILTER",
+        _ => return name,
+    };
+    if !set(name) && set(fallback) { fallback } else { name }
+}
+
+pub(crate) fn variable(name: &'static str) -> &'static str {
+    variable_for(name, |key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+}
+
 fn environment(of: &Setting) -> Option<f64> {
-    let name = of.env?;
+    let name = variable(of.env?);
     let text = std::env::var(name).ok()?;
+    if of.target == Target::PathTracing {
+        let mode = crate::render::pt::boot_override();
+        if mode.is_none() {
+            tracing::warn!("settings: {name}={text} is neither 1 nor 0; the file counts");
+        }
+        return mode.map(|mode| f64::from(mode as u8));
+    }
+    // (The launcher's switch, which it always says: only what the overlay starts with until the player has chosen something in the game.)
+    if of.target == Target::OverlayMode && matches!(text.trim(), "" | "0" | "1") {
+        return None;
+    }
+    // (The launcher's switch too. It keeps the choice in the file, and what was chosen there in the game counts: `render::renewed`.)
+    if of.target == Target::Ours(Ours::SteadyLight) {
+        return None;
+    }
     let value = meant(of, &text);
     if value.is_none() {
         tracing::warn!("settings: {name}={text} is nothing {} can be; the file counts", of.key);
@@ -241,17 +326,36 @@ fn environment(of: &Setting) -> Option<f64> {
     value
 }
 
-/// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
+/// The last valid choice wins. A generated default for a texture scale yields to an explicit value.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), own: None }).collect();
+    options_with(path, file, foreign::count())
+}
+
+/// `legacy`: other programs' keys may count as ours ([`foreign`]).
+fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
+    let mut brought = Vec::new();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), between: None, own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if e.key == sound::NAME || pad_menu::is(e.key) {
+                continue;
+            }
             if anothers_key(e.key) {
                 tracing::debug!("settings: {at}: {} is another program's, and stays as it is", e.key);
+            } else if let Some(line) = foreign::line(e.key, e.value) {
+                match line {
+                    foreign::Line::Ours(key, value) if legacy && !file.entries().any(|e| e.key == key) => {
+                        tracing::info!("settings: {at}: {} = {} counts as {key} = {value} (LARP_LEGACY_SETTINGS=0: not)", e.key, e.value);
+                        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key) {
+                            o.pick = choice(o.def, value).flatten();
+                        }
+                    }
+                    _ => brought.push(e.key),
+                }
             } else {
                 tracing::warn!("settings: {at}: nobody knows `{}`", e.key);
             }
@@ -265,14 +369,38 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             continue;
         }
-        match choice(o.def, e.value) {
-            Some(pick) => o.pick = pick,
+        let pick = choice(o.def, e.value);
+        if pick.is_none() && let Some((min, max)) = texture_distance(e.key).or_else(|| render_scale(o.def))
+            && let Ok(n) = e.value.parse::<f64>() && (min..=max).contains(&n)
+        {
+            o.pick = None;
+            o.between = Some(n);
+            continue;
+        }
+        match pick {
+            // An edit in [picture] may precede the generated 'default' in [untested].
+            Some(None) if (o.pick.is_some() || o.between.is_some()) && texture_distance(e.key).is_some() => {
+                tracing::info!("settings: {at}: keeping the explicit {} above this duplicate default", e.key);
+            }
+            Some(pick) => {
+                o.pick = pick;
+                o.between = None;
+            }
+            // (`#` begins a comment here, so `adapter = #2` reads as nothing, too: the start reads that key by itself, `start::card_options`.)
+            None if e.key == "adapter" && e.value.trim().is_empty() => o.pick = None,
             None if anothers_value(e.key, e.value) => {
                 o.pick = None;
                 tracing::info!("settings: {at}: {} = {} is another program's; here it is the default", e.key, e.value);
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    if !brought.is_empty() {
+        tracing::info!("settings: {}: another program's, and they do nothing here: {}", path.display(), brought.join(", "));
+    }
+    let last = |key| file.entries().filter(|e| e.key == key).last().map(|e| e.value);
+    if let (Some(o), Some(id), Some(name)) = (opts.iter().find(|o| sound::is(o.def)), last(sound::DEVICE), last(sound::NAME)) {
+        sound::named(o.def, id, name);
     }
     for o in &mut opts {
         o.running = o.pick;
@@ -326,6 +454,13 @@ fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
 fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
     let _one = one_writes();
     let pick = state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == of.key)?.pick);
+    if sound::is(of) {
+        let output = pick.and_then(sound::output);
+        let [id, name] = output.map_or([const { String::new() }; 2], |output| [output.id, output.name]);
+        let lines = [(of.key, if id.is_empty() { "default" } else { &id }), (sound::NAME, &name)];
+        let kept = keep_lines(path, &lines, file::section(of.page));
+        return kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"));
+    }
     let kept = keep(path, of, pick.map_or("default", |i| of.choices[i].text));
     kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"))
 }
@@ -334,6 +469,13 @@ fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
 fn one_writes() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The settings are there once in a program: tests that put others in their place go one after the other.
+#[cfg(test)]
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -347,9 +489,35 @@ fn keep(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
 }
 
 fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Result<()> {
+    keep_lines(path, &[(key, value)], section)
+}
+
+fn keep_lines(path: &Path, lines: &[(&str, &str)], section: &str) -> std::io::Result<()> {
     let before = read(path)?;
     let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
-    file.set(key, value, section);
+    for (key, value) in lines {
+        file.set(key, value, section);
+        if *value == "default" && texture_distance(key).is_some() {
+            // File::set replaces only the last occurrence. Preserve earlier overrides as comments
+            // so a menu reset still counts when the file is read again.
+            let mut duplicates: Vec<_> = file.entries().filter(|e| e.key == *key).map(|e| e.line).collect();
+            duplicates.pop();
+            if !duplicates.is_empty() {
+                let text = file.text();
+                let mut reset = String::with_capacity(text.len());
+                for (i, line) in text.trim_start_matches('\u{feff}').split_inclusive('\n').enumerate() {
+                    if i == 0 && text.starts_with('\u{feff}') {
+                        reset.push('\u{feff}');
+                    }
+                    if duplicates.contains(&(i + 1)) {
+                        reset.push_str("; ");
+                    }
+                    reset.push_str(line);
+                }
+                file = file::File::parse(&reset);
+            }
+        }
+    }
     write(path, before.as_deref(), &file.text())
 }
 
@@ -375,8 +543,10 @@ pub fn load(path: PathBuf) {
     };
     let file = file::File::parse(&text);
     tequila_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
+    pad_menu::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    path_tracing_brings_its_denoiser(&mut opts);
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
@@ -393,6 +563,8 @@ pub(crate) fn home() -> Option<PathBuf> {
 }
 
 /// What the player should know of the file.
+// (For a menu to show: a notice and the log say it so far.)
+#[allow(dead_code)]
 pub(crate) fn trouble() -> Option<String> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -433,6 +605,50 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     Some((o.def.key, said))
 }
 
+/// Path Tracing works only with DLSS and Ray Reconstruction, whose default is off. Whoever chose the one and said nothing of the other gets both;
+/// what he did choose stays (`render::start` says that Path Tracing does not run then).
+fn path_tracing_brings_its_denoiser(opts: &mut [Opt]) {
+    if path_tracing_lacks(opts) != [("ray_reconstruction", "on")] {
+        return;
+    }
+    if let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::RayReconstruction && o.value().is_none()) {
+        o.pick = choice(o.def, "on").flatten();
+        o.running = o.pick;
+        tracing::info!("settings: ray_reconstruction = on, which path_tracing needs");
+    }
+}
+
+/// What has to be chosen beside Path Tracing for it to run, as far as it is on.
+fn path_tracing_lacks(opts: &[Opt]) -> Vec<(&'static str, &'static str)> {
+    let value = |target| opts.iter().find(|o| o.def.target == target).and_then(Opt::value);
+    if value(Target::PathTracing).is_none_or(|v| v == 0.0) {
+        return Vec::new();
+    }
+    let lacks = [
+        (value(Target::Upscaler).is_some_and(|v| v != 1.0), ("upscaler", "dlss")),
+        (value(Target::RayReconstruction).is_none_or(|v| v == 0.0), ("ray_reconstruction", "on")),
+    ];
+    lacks.into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect()
+}
+
+/// The player turned Path Tracing on in a menu: what it needs goes on with it, as in the launcher, and he hears why it does not start yet.
+fn path_tracing_chosen(path: &Path) {
+    let lacks = state().as_ref().map_or_else(Vec::new, |s| path_tracing_lacks(&s.opts));
+    if crate::render::pt::rr_offered() {
+        for (key, value) in lacks {
+            let done = named(key, value).and_then(|pick| take(key, pick)).and_then(|(_, def)| keep_chosen(path, def));
+            if let Err(why) = done {
+                tracing::warn!("settings: path_tracing needs {key} = {value}: {why}");
+            }
+        }
+    }
+    if wanted(Target::PathTracing).is_some_and(|v| v != 0.0)
+        && let Some(why) = crate::render::pt::why_not_now()
+    {
+        crate::panels::notice("Path Tracing", why);
+    }
+}
+
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
 
 /// Tells who has to know of an option that is not only a field of the engine's settings.
@@ -445,43 +661,80 @@ fn tell(o: &Opt) {
         Target::HudPlacement => crate::render::laid::set_radar_at_edge(value == Some(1.0)),
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
-        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
+        Target::SharperTextures => engine::texture_distance::sharper(value),
         Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
-        Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
-        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        Target::NeuralRendering => {
+            crate::render::neural::ask_force(value == Some(2.0));
+            crate::render::neural::ask(value.is_some_and(|v| v != 0.0));
+        }
+        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.map_or(crate::render::neural::USUAL_PART, |part| part as f32)),
+        Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
+        Target::NrPreset => crate::render::neural::ask_preset(value.map(|v| v as u32)),
+        Target::NrStyle => crate::render::neural::ask_style(value.map(|v| v as u32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
+        Target::FirstPersonPrompt => engine::first_person::offer(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::ThirdPersonFov => engine::view_angle::set_third_person(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
-        Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
+        Target::ColorFilter => engine::color_filter::set(value.map(|v| v as f32)),
+        Target::Hdr => crate::render::hdr::set(crate::render::hdr::Mode::of(value)),
+        Target::Reno4(field) => crate::reno4::set(field, value.map(|v| v as f32)),
+        Target::HdrUiNits => crate::render::hdr::set_ui_nits(value.unwrap_or(203.0) as f32),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
-        Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::ScreenEffect(effect) => {
+            if effect == ScreenEffect::Vignette {
+                crate::reno4::master_vignette(value != Some(0.0));
+            }
+            engine::effects::keep(effect, value != Some(0.0));
+            if effect == ScreenEffect::DepthOfField {
+                engine::effects::focus_in_cutscenes_only(value == Some(2.0));
+            }
+        }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
-        Target::MipBias => crate::render::samplers::set_bias(value),
+        Target::MipBias => {
+            crate::render::samplers::set_bias(value);
+            engine::texture_distance::bias(value);
+        }
         Target::Upscaler => crate::render::upscaler::ask(value.map(|v| v as u32)),
         Target::UpscalerScale => crate::render::upscaler::ask_part(value),
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
-        Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
+        Target::PathTracing => {
+            let mode = crate::render::pt::ProfileMode::from_u8(value.unwrap_or_default() as u8);
+            if let Err(why) = crate::render::pt::ask_mode(mode as u8) {
+                tracing::warn!(why, ?mode, "Path Tracing unavailable");
+            }
+        }
+        Target::StandaloneRtao => {
+            if let Err(why) = crate::render::pt::ask_rtao(value == Some(1.0)) {
+                tracing::warn!(why, "Standalone RTAO unavailable");
+            }
+        }
+        Target::RayReconstruction => {
+            crate::render::rr::ask_force(value == Some(2.0));
+            crate::render::rr::ask(value.is_some_and(|v| v != 0.0));
+        }
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
-        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts | Target::F10Style | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
         // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide => {}
+        // (Full-detail reflections are asked for once, before the engine runs: `engine::ultra`.)
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide | Target::FullReflections => {}
     }
 }
 
@@ -505,12 +758,14 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::Adapter => crate::render::choose_card(value.map(|v| v as usize)),
         Ours::Pace => crate::render::refresh::set_pace(value.unwrap_or(0.0) as i32),
         Ours::DarkTitle => crate::system::comfort::dark_title(value.filter(|&v| v < 2.0).map(|v| v != 0.0)),
+        Ours::AntiLag2 => crate::render::antilag::request(value == Some(1.0)),
         Ours::KeepAwake => crate::system::comfort::keep_awake(value != Some(0.0)),
         Ours::PauseIdle => crate::render::idle::set(Duration::from_secs(value.unwrap_or(0.0) as u64)),
         Ours::RecordSide => crate::system::hold_render_threads(value != Some(0.0)),
         Ours::SkipIntro => crate::system::skip_films(value.unwrap_or(0.0) as u8),
         Ours::SkipStart => tequila_input::answer_start_screen(value == Some(1.0)),
         Ours::SpeakerVolume => tequila_sound::set_echo(value.unwrap_or(1.0) as f32),
+        Ours::AudioDevice | Ours::AudioVolume | Ours::AudioMuteBackground | Ours::AudioSpeakers | Ours::AudioLatency | Ours::AudioRealtime => sound::tell(what, value),
         Ours::PreloadWorkers => crate::render::set_compile_threads(value.unwrap_or(0.0) as u32),
         Ours::Stretch => crate::render::canvas::set_stretch(value == Some(1.0)),
         Ours::PauseBars => crate::render::canvas::set_pause_bars(value != Some(0.0)),
@@ -519,8 +774,9 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
+        Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
+        Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores | Ours::SteadyLight => {}
     }
 }
 
@@ -535,7 +791,7 @@ pub fn screenshot_folder() -> &'static str {
 }
 
 /// What the player chose for an option, if he did.
-fn value_of(key: &str) -> Option<f64> {
+pub(crate) fn value_of(key: &str) -> Option<f64> {
     state().as_ref()?.opts.iter().find(|o| o.def.key == key)?.value()
 }
 
@@ -590,9 +846,25 @@ pub(crate) fn panel_scale() -> f32 {
     wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.75, 2.0) as f32)
 }
 
-/// How dense their background is.
-pub(crate) fn panel_opacity() -> f32 {
-    wanted(Target::PanelOpacity).map_or(0.8, |v| v.clamp(0.2, 1.0) as f32)
+/// How large the engine draws now, for the row of the upscaler's mode: a saved Native may be drawn smaller, and else nobody says so.
+pub(crate) fn drawn_status() -> String {
+    let known = state().as_ref().and_then(|s| {
+        let mode = s.opts.iter().find(|o| o.def.target == Target::UpscalerScale)?;
+        Some((s.output?, mode.value() == Some(1.0)))
+    });
+    let Some(((w, h), native)) = known else { return String::new() };
+    // (Not while the settings are held: the renderer asks for them, too.)
+    let now = crate::render::facts::now([w, h], None);
+    says_drawn([w, h], now.drawn_for.map(|[w, h, ..]| [w, h]), native, now.series_s)
+}
+
+fn says_drawn([w, h]: [u32; 2], drawn: Option<[u32; 2]>, native: bool, series_s: bool) -> String {
+    match drawn {
+        None => "No effect now: the game's own upscaler runs.".into(),
+        // (The limits are those of the renderer's `upscaler.rs`, `for_console`.)
+        Some([dw, dh]) if native && series_s && dw * 10 < w * 9 => format!("Draws {dw}x{dh} now. Series S has Native only with DLSS up to 2560x1440."),
+        Some([dw, dh]) => format!("Draws {dw}x{dh} for {w}x{h} now."),
+    }
 }
 
 /// An option as a menu shows it.
@@ -606,18 +878,31 @@ pub(crate) struct Shown {
     pub(crate) fixed: Option<(String, &'static str)>,
 }
 
+/// Reflect Native's active streaming hook and the renderer's default upscaler mode.
+fn layer_default(target: Target) -> Option<&'static str> {
+    match target {
+        Target::UpscalerScale => Some("quality"),
+        Target::SharperTextures if engine::texture_distance::automatic() => Some("off"),
+        _ => target.layer_default(),
+    }
+}
+
 /// All options that do something here and can be chosen while the game runs.
 pub(crate) fn shown() -> Vec<Shown> {
     let guard = state();
     let output = guard.as_ref().and_then(|s| s.output);
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
-        def: o.def,
-        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
+        // A render scale between the steps is no choice of the menu's: it stands here as a number, in the place of what is usual.
+        usual: o.between.filter(|_| o.def.target == Target::UpscalerScale).map(|v| o.text(v))
+            .or_else(|| layer_default(o.def.target).map(str::to_owned))
+            .or_else(|| o.between.or(o.own).map(|v| o.text(v)))
+            .unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
-        fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
+        fixed: o.env.map(|v| (o.text(v), variable(o.def.env.unwrap_or_default()))),
     });
     all.collect()
 }
@@ -625,7 +910,7 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// It changes nothing in a picture of this size.
 fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
-        // (The interface is as wide as such a picture.)
+        // (Both are the same place then.)
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
@@ -639,11 +924,48 @@ fn idle(of: &Setting) -> bool {
     matches!(of.target, Target::PanelSide) || of.choices.len() < 2
 }
 
+/// Save the whole reset once, then publish it live only after the write succeeds.
+pub(crate) fn reset_reno4() -> Result<(), String> {
+    let _writer = one_writes();
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("Settings unavailable")?;
+    let mut lines = Vec::new();
+    let mut changes = Vec::new();
+    for (i, o) in s.opts.iter().enumerate() {
+        if o.env.is_some() {
+            continue;
+        }
+        let value = match o.def.target {
+            // Explicit diffuse white prevents inheriting an unrelated overlay white.
+            Target::Reno4(2) => "203",
+            Target::Reno4(_) | Target::HdrUiNits => "default",
+            _ => continue,
+        };
+        let pick = choice(o.def, value).ok_or_else(|| format!("Invalid default for {}", o.def.key))?;
+        lines.push((o.def.key, value));
+        changes.push((i, pick));
+    }
+    if changes.is_empty() {
+        return Err("All RenoDX settings are locked".into());
+    }
+    keep_lines(&s.path, &lines, "picture").map_err(|e| e.to_string())?;
+    for (i, pick) in changes {
+        let o = &mut s.opts[i];
+        o.select(pick);
+        tell(o);
+    }
+    Ok(())
+}
+
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
 /// does not, or that it only counts until the game ends.
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     let (path, def) = take(key, pick)?;
-    keep_chosen(&path, def)
+    let kept = keep_chosen(&path, def);
+    if kept.is_ok() && def.target == Target::PathTracing {
+        path_tracing_chosen(&path);
+    }
+    kept
 }
 
 /// An option gets another of its choices until the game ends. (While the player goes through them.)
@@ -668,7 +990,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let s = guard.as_mut().ok_or("there are no settings")?;
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
-        return Err(format!("{by} in the environment says it"));
+        return Err(format!("{} in the environment says it", variable(by)));
     }
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
@@ -676,15 +998,36 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let def = o.def;
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
-    if !o.select(pick) {
+    let at_once = o.select(pick);
+    if at_once {
+        tell(o);
+    }
+    if matches!(def.target, Target::RayReconstruction | Target::RrPreset | Target::DlssPreset | Target::BeerRr) {
+        tracing::info!("settings: DLSS is asked for {}", dlss_state(&s.opts));
+    }
+    if !at_once {
         return Ok((s.path.clone(), def));
     }
-    tell(o);
     if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
     Ok((s.path.clone(), def))
+}
+
+/// What is asked of DLSS and Ray Reconstruction in this run, for the log: a change of one is seldom understood without the others.
+fn dlss_state(opts: &[Opt]) -> String {
+    let of = |key: &str| {
+        let text = opts.iter().find(|o| o.def.key == key).and_then(|o| Some(o.text(o.value()?)));
+        format!("{key} = {}", text.as_deref().unwrap_or("default"))
+    };
+    ["ray_reconstruction", "rr_preset", "dlss_preset", "beer_rr"].map(of).join(", ")
+}
+
+fn camera_notice(on: bool) {
+    if wanted(Target::Ours(Ours::CameraNotice)) != Some(0.0) {
+        crate::panels::brief(if on { "First person" } else { "Third person" });
+    }
 }
 
 /// LMB v0.9.0 settings/store.rs (GPL-3.0-or-later). The shortcut is saved
@@ -702,27 +1045,138 @@ pub(crate) fn first_person_session() {
         tell(o);
         on
     };
-    crate::panels::brief(if on { "First person" } else { "Third person" });
+    camera_notice(on);
+}
+
+fn f7_pick(o: &mut Opt, on: bool) -> Result<(), &'static str> {
+    if o.env.is_some() {
+        return Err("Set by LARP_FIRST_PERSON");
+    }
+    o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
+    Ok(())
+}
+
+/// The title's own 1P/3P prompt changed the view: the menu's row follows, for this run only, as with the pad's shortcut. Called on the game's
+/// update thread, so it does not wait: while the settings are busy the change stays queued.
+pub(crate) fn follow_first_person() {
+    let mut guard = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(on) = engine::first_person::take_prompted() else { return };
+    if let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson && o.env.is_none())) {
+        // `pick` is what the file keeps: only `running` belongs to the prompt.
+        o.running = choice(o.def, if on { "on" } else { "off" }).flatten();
+    }
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
 pub fn change_first_person() {
-    let on = !engine::first_person::on();
-    engine::first_person::set(on);
-    crate::panels::brief(if on { "First person" } else { "Third person" });
-    let path = state().as_mut().and_then(|s| {
-        let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
-        o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
-        Some((s.path.clone(), o.def))
-    });
-    let Some((path, def)) = path else { return };
-    // (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
-    let written = move || match keep_chosen(&path, def) {
-        Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
-        Err(why) => tracing::warn!("settings: {} = {}: {why}", def.key, if on { "on" } else { "off" }),
+    let (path, def, on) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson) else { return };
+        let on = !engine::first_person::on();
+        if let Err(why) = f7_pick(o, on) {
+            drop(guard);
+            return crate::panels::brief(why);
+        }
+        tell(o);
+        (s.path.clone(), o.def, on)
     };
-    if let Err(e) = std::thread::Builder::new().name("pc-settings".into()).spawn(written) {
-        tracing::warn!("settings: what was changed is not kept: {e}");
+    camera_notice(on);
+    keep_later(path, def, if on { "on" } else { "off" });
+}
+
+/// Applies `key = value` immediately in memory and persists it on a background thread via [`keep_later_value`].
+/// Matches F7/F3 so rapid toggles never re-apply stale values on the worker thread.
+pub(crate) fn choose_later(key: &str, value: &'static str) -> Result<Option<std::thread::JoinHandle<()>>, String> {
+    let (path, def) = take(key, named(key, value)?)?;
+    Ok(keep_later_value(path, def, value))
+}
+
+/// The overlay's key was pressed, and this is how much of the overlay there is now: the next start begins with it. (After VK v0.9.1's
+/// `cycle_overlay`, GPL-3.0-or-later.) Where the environment says how much there is, a press counts until the game ends.
+pub(crate) fn keep_overlay_mode(size: u32) {
+    let (path, def, text) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.target == Target::OverlayMode) else { return };
+        let Some(pick) = o.def.choices.iter().position(|c| c.value == f64::from(size)) else { return };
+        if o.env.is_some() || o.pick == Some(pick) {
+            return;
+        }
+        o.select(Some(pick));
+        (s.path.clone(), o.def, o.def.choices[pick].text)
+    };
+    keep_later(path, def, text);
+}
+
+/// The file keeps what a key changed. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+fn keep_later(path: PathBuf, def: &'static Setting, said: &'static str) {
+    let _ = keep_later_value(path, def, said);
+}
+
+fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -> Option<std::thread::JoinHandle<()>> {
+    let written = move || match keep_chosen(&path, def) {
+        Ok(()) => tracing::info!("settings: {} = {value}", def.key),
+        Err(why) => tracing::warn!("settings: {} = {value}: {why}", def.key),
+    };
+    std::thread::Builder::new()
+        .name("pc-settings".into())
+        .spawn(written)
+        .inspect_err(|e| tracing::warn!("settings: what was changed is not kept: {e}"))
+        .ok()
+}
+
+/// Its key: neural rendering on or off, at once; the file keeps it, as the menu's row does.
+fn change_neural_rendering() {
+    const KEY: &str = "neural_rendering";
+    let on = wanted(Target::NeuralRendering).is_none_or(|v| v == 0.0);
+    match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
+        Ok((path, def)) => {
+            crate::panels::brief(if on { "Neural Rendering on" } else { "Neural Rendering off" });
+            keep_later(path, def, if on { "on" } else { "off" });
+        }
+        Err(why) => crate::panels::brief(&format!("Neural Rendering: {why}")),
+    }
+}
+
+/// A key looked at once a frame.
+struct Hotkey {
+    held: AtomicBool,
+}
+
+impl Hotkey {
+    const fn new() -> Hotkey {
+        Hotkey { held: AtomicBool::new(false) }
+    }
+
+    /// Whether it went down since the last look, and is `ours` to act on. One that went down while it was not (a menu, another window) does
+    /// nothing until it is let go.
+    fn pressed(&self, down: bool, ours: impl FnOnce() -> bool) -> bool {
+        !self.held.swap(down, Relaxed) && down && ours()
+    }
+}
+
+/// Looks at the key for neural rendering, once a frame: F3, or what the player made it. The imported menu has F3 for its figures; an open menu, the
+/// overlay, Alt and a control the player put on the key have it first.
+fn look_at_keys() {
+    use tequila_input::mnk::{self, Own};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_MENU};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    static NEURAL: Hotkey = Hotkey::new();
+    // SAFETY: plain questions.
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
+    let ours = || {
+        // SAFETY: a plain question.
+        let front = unsafe { GetForegroundWindow() } as usize;
+        crate::system::window::handle() == Some(front) && !crate::panels::open() && !mnk::capturing_rebind() && !down(VK_MENU)
+    };
+    let theirs = |vk: u8| crate::panels::is_overlay_key(vk.into()) || (u16::from(vk) == VK_F3 && crate::panels::f1::has_f3());
+    if NEURAL.pressed(mnk::own_key(Own::NeuralRendering, |vk| down(vk.into()) && !theirs(vk)), ours) {
+        change_neural_rendering();
     }
 }
 
@@ -797,8 +1251,28 @@ impl Block {
 }
 
 /// What the engine gets for a field: what Max Ray Tracing holds it at, else what is chosen, unless that breaks the picture. None: its own.
-fn counts(key: &'static str, chosen: Option<f64>, own: f64) -> Option<f64> {
+fn counts(key: &'static str, chosen: Option<f64>, own: f64, output: Option<(u32, u32)>) -> Option<f64> {
+    if key == "lens_flares_screen_res_div_exponent" {
+        return held::lens_flares_held(chosen, own, output);
+    }
     crate::render::raw::holds(key).or_else(|| held::held(key, chosen, Some(own)))
+}
+
+/// Native has a separate larp-game. Mirror the near and middle tiers and bounds of
+/// crates/larp-game/src/settings.rs::texture_distance, leaving distant and lower material tiers alone.
+fn texture_distance(key: &str) -> Option<(f64, f64)> {
+    let bounds = match key {
+        "tex_lod_scale_global" | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_hd" | "tex_lod_scale_orphan_hd" => (0.25, 4.0),
+        "tex_lod_scale_mat_high" => (0.0625, 1.0),
+        _ => return None,
+    };
+    static ON: OnceLock<bool> = OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("LARP_DRAW_TEXTURE_DISTANCE").is_none() || larp_core::switch::on("LARP_DRAW_TEXTURE_DISTANCE")).then_some(bounds)
+}
+
+/// The parts of the output's width that the upscaler's mode takes beside its named steps (as its environment variable does).
+fn render_scale(of: &Setting) -> Option<(f64, f64)> {
+    (of.target == Target::UpscalerScale).then_some((0.33, 1.0))
 }
 
 /// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
@@ -811,14 +1285,23 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
         // (From which size on something is left out: it goes the other way, and only things closer than usual are.)
         "small_cull_threshold" if scale < 1.0 && own > 0.0 => (own / scale).min(4.0),
         "small_cull_threshold" if scale < 1.0 => ((1.0 - scale) * 2.5).clamp(0.0, 4.0),
+        _ if own > 0.0 => {
+            let (min, max) = texture_distance(key)?;
+            (own * scale).clamp(min, max)
+        }
         _ => return None,
     })
 }
 
 /// The engine keeps the distance of its objects' detail a second time, where these settings do not reach ([`engine::draw_distance`]).
 fn tell_distance(opts: &[Opt], scale: Option<f64>) {
-    let o = opts.iter().find(|o| o.def.key == "lod_scale");
-    engine::draw_distance::set(o.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
+    engine::draw_distance::set(distance(opts, scale));
+}
+
+/// The distance of its objects' detail that the player's settings come to; none: the engine's own.
+fn distance(opts: &[Opt], scale: Option<f64>) -> Option<f64> {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))
 }
 
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
@@ -829,30 +1312,40 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
+    let mut picture_note = None;
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
+        // The size of the picture is settled once, before options so resolution-aware floors (e.g. lens flares) see it on pass 1.
+        let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
+        if let Some(o) = s.opts.iter_mut().find(|o| o.def.at_launch()) {
+            let was = block.has(o.def.target).unwrap_or_default();
+            // (The engine's own size, before ours goes over it.)
+            o.own.get_or_insert(was);
+            let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed(size_of(was))));
+            block.takes(o.def.target, size(w, h));
+            interface(block, (w, h));
+            picture_note = Some(format!("the picture is {w}x{h}"));
+        }
         for o in &mut s.opts {
+            // (Settled above. The bare `resolution` here would undo `aspect_ratio`, `supersampling` and `LARP_ULTRAWIDE=1`.)
+            if o.def.at_launch() {
+                continue;
+            }
             let Some(was) = block.has(o.def.target) else { continue };
             // (The engine is just being given another black level for a moment: [`late`].)
             if o.def.key == "hdr_black_level" && late::keeps(was) {
                 continue;
             }
             let own = *o.own.get_or_insert(was);
-            let now = counts(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
+            let now = counts(o.def.key, o.value(), own, s.output).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
             }
         }
         tell_distance(&s.opts, scale);
-        // The size of the picture is settled once: the engine makes its pictures once.
-        if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
-            let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
-            let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
-            let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
-            block.takes(o.def.target, size(w, h));
-            interface(block, (w, h));
-            ours.push(format!("the picture is {w}x{h}"));
+        if let Some(note) = picture_note {
+            ours.push(note);
         }
     }
     first.then(|| ours.join(", "))
@@ -938,8 +1431,9 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
-        let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
-        let v = counts(key, o.value(), own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let by_distance = farther && (BY_DISTANCE.contains(&key) || texture_distance(key).is_some());
+        let Some(own) = o.own.filter(|_| changed.contains(&key) || by_distance || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
+        let v = counts(key, o.value(), own, s.output).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));
@@ -950,7 +1444,8 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
-    engine::finer::frame();
+    engine::texture_distance::frame();
+    look_at_keys();
     if late::step_is() != late::Step::Done
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
@@ -1098,7 +1593,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 false
             });
             engine::budget::fit(base, w, h)?;
-            if !wide {
+            if let Some(interface) = engine::wide::plane().filter(|_| wide) {
+                let edges = wanted(Target::HudPlacement) == Some(1.0);
+                engine::wide_interface::install(base, (w, h), interface, edges);
+            } else {
                 engine::shapes::fit(base, w, h)?;
             }
             crate::render::canvas::set_smaller(smaller);
@@ -1141,6 +1639,58 @@ mod tests {
     }
 
     #[test]
+    fn tracing_profiles_default_off_and_change_at_reset() {
+        use crate::render::pt::{ProfileMode, profile_vars};
+        for key in ["path_tracing", "standalone_rtao"] {
+            let def = setting(key);
+            assert_eq!(def.target.layer_default(), Some("off"));
+            assert_eq!(when_of(def), When::Reset);
+            assert!(file::default_text().contains(&format!("{key} = default")));
+            assert_eq!(named(key, "default"), Ok(None));
+        }
+        assert_eq!(profile_vars(ProfileMode::Off), None);
+        for mode in [ProfileMode::Off, ProfileMode::Lite, ProfileMode::Full] {
+            let mut all = opts(&format!("[picture]\npath_tracing = {}\nstandalone_rtao = on", mode.as_str()));
+            let value = opt(&mut all, "path_tracing").value().unwrap();
+            assert_eq!(ProfileMode::from_u8(value as u8), mode);
+            assert_eq!(opt(&mut all, "standalone_rtao").value(), Some(1.0));
+            if let Some(vars) = profile_vars(mode) {
+                let full = mode == ProfileMode::Full;
+                assert!(vars.contains(&("LARP_PT_LITE", "1")));
+                assert!(vars.contains(&("LARP_PT_ENABLE_SUN", if full { "1" } else { "0" })));
+                assert!(vars.contains(&("LARP_PT_GI_BOUNCE_STRENGTH", if full { "0.75" } else { "0" })));
+            }
+        }
+        assert!(named("path_tracing", "ultra").is_err());
+    }
+
+    #[test]
+    fn path_tracing_brings_ray_reconstruction_unless_the_player_said_no() {
+        let rr = |text: &str| {
+            let mut all = opts(text);
+            path_tracing_brings_its_denoiser(&mut all);
+            opt(&mut all, "ray_reconstruction").value()
+        };
+        let lacks = |text: &str| path_tracing_lacks(&opts(text));
+        for mode in ["lite", "full"] {
+            assert_eq!(rr(&format!("path_tracing = {mode}")), Some(1.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nupscaler = dlss\nray_reconstruction = default")), Some(1.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nray_reconstruction = force on")), Some(2.0));
+            // An own choice stays, and the menu knows what to change.
+            assert_eq!(rr(&format!("path_tracing = {mode}\nray_reconstruction = off")), Some(0.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nupscaler = fsr")), None);
+            assert_eq!(lacks(&format!("path_tracing = {mode}\nupscaler = fsr")), [("upscaler", "dlss"), ("ray_reconstruction", "on")]);
+            assert_eq!(lacks(&format!("path_tracing = {mode}\nray_reconstruction = on")), []);
+        }
+        for off in ["", "path_tracing = off", "path_tracing = default"] {
+            assert_eq!((rr(off), lacks(off).len()), (None, 0));
+        }
+        for (key, value) in lacks("path_tracing = full\nupscaler = off") {
+            assert!(named(key, value).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn native_picture_controls_round_trip_through_settings_ini() {
         let text = file::default_text();
         for (key, default) in [
@@ -1163,6 +1713,78 @@ mod tests {
         for (key, invalid) in [("color_temperature", "-101%"), ("darkening_strength", "nan"), ("nr_passes", "0"), ("nr_color_tone", "120%")] {
             assert!(named(key, invalid).is_err());
         }
+    }
+
+    #[test]
+    fn depth_of_field_reads_its_three_values() {
+        let read = |text: &str| opt(&mut opts(&format!("[picture]\ndepth_of_field = {text}\n")), "depth_of_field").value();
+        for (text, want) in [("off", Some(0.0)), ("on", Some(1.0)), ("cutscenes", Some(2.0)), ("Cutscenes", Some(2.0)), ("default", None), ("sometimes", None)] {
+            assert_eq!(read(text), want, "{text}");
+        }
+        let def = setting("depth_of_field");
+        assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "cutscenes", "on"]);
+        for (text, want) in [("0", 0.0), ("1", 1.0), ("off", 0.0), ("on", 1.0), ("cutscenes", 2.0)] {
+            assert_eq!(meant(def, text), Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_render_scale_between_the_steps_counts_from_the_file() {
+        let read = |text: &str| {
+            let mut all = opts(&format!("[picture]\nupscaler_mode = {text}\n"));
+            let o = opt(&mut all, "upscaler_mode");
+            (o.pick.map(|i| o.def.choices[i].text), o.value())
+        };
+        assert_eq!(read("0.75"), (None, Some(0.75)));
+        assert_eq!(read("0.33"), (None, Some(0.33)));
+        assert_eq!(read("0.99"), (None, Some(0.99)));
+        assert_eq!(read("0.5"), (Some("performance"), Some(0.5)));
+        assert_eq!(read("1.0"), (Some("native"), Some(1.0)));
+        for bad in ["0.32", "1.01", "75", "75%", "NaN"] {
+            assert_eq!(read(bad), (None, None), "{bad}");
+        }
+        // A step picked in the menu takes its place.
+        let mut all = opts("[picture]\nupscaler_mode = 0.75\n");
+        let o = opt(&mut all, "upscaler_mode");
+        assert!(o.select(choice(o.def, "balanced").unwrap()));
+        assert_eq!(o.value(), Some(0.58));
+    }
+
+    #[test]
+    fn every_upscaler_mode_is_kept_for_the_next_start() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-modes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        // (As the launcher leaves it.)
+        std::fs::write(&path, "[picture]\r\nupscaler = dlss\r\nupscaler_mode = quality ; mine\r\nunchanged = 7\r\n").unwrap();
+        load(path.clone());
+        let def = setting("upscaler_mode");
+        for pick in (0..def.choices.len()).map(Some).chain([None, Some(0)]) {
+            choose("upscaler_mode", pick).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let word = pick.map_or("default", |i| def.choices[i].text);
+            assert_eq!(text.lines().filter(|l| l.starts_with("upscaler_mode")).collect::<Vec<_>>(), [format!("upscaler_mode = {word}")]);
+            assert!(text.contains("upscaler = dlss\r\n") && text.contains("unchanged = 7\r\n"));
+            // The next start.
+            *state() = None;
+            load(path.clone());
+            assert_eq!(wanted(Target::UpscalerScale), pick.map(|i| def.choices[i].value), "{word}");
+            let shown = shown().into_iter().find(|o| o.def.key == "upscaler_mode").unwrap();
+            assert_eq!((shown.pick, shown.running, shown.usual.as_str()), (pick, pick, "quality"));
+        }
+        *state() = None;
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_menu_says_when_native_is_drawn_smaller() {
+        assert_eq!(says_drawn([1920, 1080], Some([1920, 1080]), true, true), "Draws 1920x1080 for 1920x1080 now.");
+        assert_eq!(says_drawn([3840, 2160], Some([3840, 2160]), true, false), "Draws 3840x2160 for 3840x2160 now.");
+        assert_eq!(says_drawn([3840, 2160], Some([2560, 1440]), false, true), "Draws 2560x1440 for 3840x2160 now.");
+        let held = says_drawn([3840, 2160], Some([2560, 1440]), true, true);
+        assert!(held.contains("2560x1440 now") && held.contains("Series S") && held.len() <= 74, "{held}");
+        assert!(says_drawn([1920, 1080], None, true, false).contains("own upscaler"));
     }
 
     #[test]
@@ -1201,12 +1823,69 @@ mod tests {
     }
 
     #[test]
+    fn reno4_reset_skips_locked_and_aborts_on_write_failure() {
+        let _one = alone();
+        let path = std::env::temp_dir().join(format!("tequila-locked-reset-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr_ui_nits = 500\nhdr_game_nits = 300\n";
+        std::fs::write(&path, text).unwrap();
+        let mut all = opts(text);
+        opt(&mut all, "hdr_ui_nits").env = Some(178.);
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(reset_reno4().is_err());
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "hdr_game_nits").value(), Some(300.));
+        drop(lock);
+        reset_reno4().unwrap();
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "hdr_ui_nits").value(), Some(178.));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("hdr_ui_nits = 500"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reno4_controls_round_trip_for_all_native_fields() {
+        let mut file = file::File::parse("[picture]\nhdr = renodx\nhdr_ui_nits = 178\n");
+        let mut seen = 0;
+        for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::Reno4(_))) {
+            seen += 1;
+            let count = def.choices.len();
+            for i in [0, count / 2, count - 1] {
+                let c = &def.choices[i];
+                assert_eq!(choice(def, c.text), Some(Some(i)), "{}", def.key);
+                file.set(def.key, c.text, "picture");
+                let mut all = opts(&file.text());
+                assert_eq!(opt(&mut all, def.key).value(), Some(c.value), "{}", def.key);
+                assert_eq!(opt(&mut all, "hdr_ui_nits").value(), Some(178.0));
+            }
+        }
+        assert_eq!(seen, 20);
+    }
+
+    #[test]
+    fn reno4_ui_settings_round_trip_and_apply_live() {
+        let mut all = opts("[picture]\nhdr = renodx\nhdr_paper_white = 150\nhdr_ui_nits = 178\n");
+        let def = setting("hdr_ui_nits");
+        assert_eq!(def.target.layer_default(), Some("203"));
+        let ui = opt(&mut all, "hdr_ui_nits");
+        assert_eq!(ui.value(), Some(178.0));
+        assert!(ui.select(choice(def, "500").unwrap()));
+        assert_eq!(ui.value(), Some(500.0));
+        assert_eq!(opt(&mut all, "hdr_paper_white").value(), Some(150.0));
+        for value in ["48", "178", "203", "500"] {
+            let mut file = file::File::parse("[picture]\nhdr = renodx\n");
+            file.set("hdr_ui_nits", value, "picture");
+            assert_eq!(opt(&mut opts(&file.text()), "hdr_ui_nits").value(), value.parse::<f64>().ok());
+        }
+    }
+
+    #[test]
     fn hdr_is_saved_for_the_next_display_probe() {
         let mut all = opts("hdr = on\n");
         let hdr = opt(&mut all, "hdr");
         assert!(!hdr.select(choice(hdr.def, "off").unwrap()));
         assert_eq!(hdr.value(), Some(1.0));
-        assert_eq!(opt(&mut opts("hdr = off\n"), "hdr").value(), Some(0.0));
+        for (text, value) in [("off", 0.0), ("hdr10", 1.0), ("1", 1.0), ("true", 1.0), ("renodx", 2.0), ("2", 2.0)] {
+            assert_eq!(opt(&mut opts(&format!("hdr = {text}\n")), "hdr").value(), Some(value), "{text}");
+        }
     }
 
     #[test]
@@ -1241,7 +1920,28 @@ mod tests {
     }
 
     #[test]
+    fn local_shadows_keep_their_level_during_play_in_both_directions() {
+        // (The engine makes the scene they are traced in once: another level under it can crash the game. VK v0.9.2, GPL-3.0-or-later.)
+        let _alone = alone();
+        let key = "rt_local_shadows";
+        for (from, to) in [("low", "high"), ("high", "low")] {
+            let state_now = State {
+                path: PathBuf::new(), unread: None, turned_off: None, opts: opts(&format!("{key} = {from}\n")), output: Some((1920, 1080)), changed: Vec::new(),
+            };
+            let before = state().replace(state_now);
+            let went = try_out(key, to);
+            let mut current = std::mem::replace(&mut *state(), before).unwrap();
+            assert_eq!(went, Ok(()));
+            assert!(current.changed.is_empty(), "the engine hears nothing of {from} to {to}");
+            let o = opt(&mut current.opts, key);
+            assert!(matches!(when_of(o.def), When::Start(_)));
+            assert_eq!((o.pick, o.running), (named(key, to).unwrap(), named(key, from).unwrap()));
+        }
+    }
+
+    #[test]
     fn a_saved_restart_choice_survives_a_failed_save_and_only_runs_after_reload() {
+        let _alone = alone();
         let folder = std::env::temp_dir().join(format!("tequila-restart-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         let path = folder.join("settings.ini");
@@ -1268,6 +1968,23 @@ mod tests {
     }
 
     #[test]
+    fn full_reflections_are_off_until_the_file_or_the_variable_says_on() {
+        let mut none = opts("");
+        assert_eq!(opt(&mut none, "full_reflections").value(), None);
+        for (text, value) in [("on", 1.0), ("off", 0.0)] {
+            let mut all = opts(&format!("full_reflections = {text}\n"));
+            assert_eq!(opt(&mut all, "full_reflections").value(), Some(value));
+        }
+        // (The words Classic takes in `LARP_FULL_REFLECTIONS`.)
+        let of = |s| meant(setting("full_reflections"), s);
+        for (words, value) in [(["1", " ON ", "true", "yes"], Some(1.0)), (["0", "Off", "FALSE", "no"], Some(0.0)), (["", "2", "full", "?"], None)] {
+            for word in words {
+                assert_eq!(of(word), value, "{word:?}");
+            }
+        }
+    }
+
+    #[test]
     fn aim_and_speed_follow_the_edges_unless_explicitly_set() {
         let aim = |s| meant(setting("aim_vignette"), s);
         assert!(aim_vignette_kept(None, None, None));
@@ -1286,7 +2003,17 @@ mod tests {
         let def = setting("pad_first_person");
         assert_eq!(def.env, Some("LARP_PAD_FIRST_PERSON"));
         assert_eq!(when_of(def), When::Now);
-        for (text, index) in [("off", 0), ("x_dpad_down", 1), ("3", 1), ("1", 2), ("2", 3), ("steam_grip", 3)] {
+        for (text, index) in [
+            ("off", 0),
+            ("x_dpad_down", 1),
+            ("3", 1),
+            ("1", 2),
+            ("2", 3),
+            ("steam_grip", 3),
+            ("triangle_dpad_down", 4),
+            ("y_dpad_down", 4),
+            ("4", 4),
+        ] {
             assert_eq!(choice(def, text), Some(Some(index)));
             assert_eq!(meant(def, text), Some(index as f64));
         }
@@ -1317,7 +2044,13 @@ mod tests {
             ("display_mode", "fullscreen", Some(1.0)),
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
+            ("resolution", "1920x1200", Some(size(1920, 1200))),
+            ("hdr", "off", Some(0.0)),
             ("hdr", "true", Some(1.0)),
+            ("hdr", "hdr10", Some(1.0)),
+            ("hdr", "RenoDX", Some(2.0)),
+            ("hdr", "2", Some(2.0)),
+            ("hdr", "3", None),
             ("upscaler", "off", Some(0.0)),
             ("first_person", "1", Some(1.0)),
             ("exposure", "-0.3", Some(-0.3)),
@@ -1358,21 +2091,64 @@ mod tests {
             ("panel_scale", "1.2", Some(1.2)),
             ("panel_scale", "60%", None),
             ("panel_opacity", "20%", Some(0.2)),
+            ("hdr_ui_nits", "1", Some(48.0)),
+            ("hdr_ui_nits", "178", Some(178.0)),
+            ("hdr_ui_nits", "999", Some(500.0)),
+            ("hdr_ui_nits", "NaN", None),
+            ("overlay_mode", "off", Some(0.0)),
+            ("overlay_mode", "MINI", Some(1.0)),
+            ("overlay_mode", "small", Some(2.0)),
+            ("overlay_mode", "full", Some(3.0)),
+            ("overlay_mode", "on", Some(3.0)),
+            ("overlay_key", "F8", Some(119.0)),
+            ("overlay_key", "none", Some(0.0)),
+            ("overlay_key", "off", Some(0.0)),
+            ("overlay_key", "F10", None),
+            ("first_person_key", "off", Some(0.0)),
             ("hdr_paper_white", "203", Some(203.0)),
             ("hdr_paper_white", "9000", Some(500.0)),
             ("upscaler_mode", "0.5", Some(0.5)),
             ("upscaler_mode", "0.2", None),
             ("ray_reconstruction", "yes", Some(1.0)),
+            ("ray_reconstruction", "1", Some(1.0)),
+            ("ray_reconstruction", "Force on", Some(2.0)),
+            ("ray_reconstruction", "force", Some(2.0)),
+            ("neural_rendering", "off", Some(0.0)),
+            ("neural_rendering", "on", Some(1.0)),
+            ("neural_rendering", "yes", Some(1.0)),
+            ("neural_rendering", "Force on", Some(2.0)),
+            ("neural_rendering", "force", Some(2.0)),
+            ("neural_rendering", "2", Some(2.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),
             ("pace", "8", Some(8.0)),
             ("pause_idle", "90", Some(90.0)),
             ("dsp_gain", "150%", Some(1.5)),
+            ("audio_volume", "45%", Some(45.0)),
+            ("audio_volume", "33", Some(33.0)),
+            ("audio_volume", "101", None),
+            ("audio_mute_background", "1", Some(1.0)),
+            ("audio_speakers", "5.1", Some(6.0)),
+            ("audio_speakers", "Stereo", Some(2.0)),
+            ("audio_latency", "safe", Some(2.0)),
+            ("audio_cores", "auto", Some(0.0)),
+            ("audio_cores", "all", Some(2.0)),
+            ("audio_realtime", "0", Some(0.0)),
+            ("audio_device", "Speakers", None),
             ("skip_intro", "all", Some(2.0)),
         ];
         for (key, text, want) in all {
             assert_eq!(meant(setting(key), text), want, "{key}={text}");
+        }
+    }
+
+    #[test]
+    fn a_blank_adapter_is_the_default() {
+        for text in ["adapter =\n", "adapter =   \n", "adapter = #2\n", "adapter = default\n", "adapter\t=\t\n"] {
+            let all = opts(text);
+            let adapter = all.iter().find(|o| o.def.key == "adapter").unwrap();
+            assert_eq!((adapter.pick, adapter.running), (None, None), "{text}");
         }
     }
 
@@ -1383,6 +2159,36 @@ mod tests {
         let mut want: Vec<&str> = vec![];
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
+    }
+
+    #[test]
+    fn the_output_is_kept_by_windows_name_for_it_and_that_of_people() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-output-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        const ID: &str = "{0.0.0.00000000}.{5e7f0000-0000-4000-8000-000000000001}";
+        std::fs::write(&path, format!("[picture]\naudio_device = {ID}\naudio_device_name = Desk (USB)\naudio_volume = 45%\n")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut all = opts(&text);
+        assert_eq!(opt(&mut all, "audio_volume").value(), Some(45.0));
+        let at = opt(&mut all, "audio_device").pick.unwrap();
+        assert_eq!(sound::output(at), Some(tequila_sound::Output { id: ID.into(), name: "Desk (USB)".into() }));
+        assert_eq!(sound::label(at), Some(("Desk (USB)".into(), false)), "it is not one of this PC's");
+        // The menus have it by its name, at its place.
+        let shown = sound::shown(setting("audio_device"));
+        assert!(shown.choices[at].text.starts_with("Desk (USB)") && shown.choices[at].value == at as f64 + 1.0);
+        // Another choice replaces both lines, and nothing else.
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        let def = setting("audio_device");
+        keep_chosen(&path, def).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        opt(&mut state().as_mut().unwrap().opts, "audio_device").pick = None;
+        keep_chosen(&path, def).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("audio_device = default\n") && kept.contains("audio_device_name = \n") && kept.contains("audio_volume = 45%\n"), "{kept}");
+        *state() = None;
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// One file for both ways to run the game: what this program does not know stays as it is, and so does the size of the picture.
@@ -1426,6 +2232,9 @@ mod tests {
         let off = [("ray_reconstruction", "off"), ("beer_rr", "off")];
         let of_card = |brand| with(&[off[0], off[1], ("upscaler", brand), ("frame_generator", brand), ("reflex", "off"), ("texture_streaming_quality", "medium")]);
         let mut presets = vec![("PS5 Pro", pro.clone()), ("PS5 Pro, 8 GB", with(&[off[0], off[1], ("texture_streaming_quality", "medium")])), ("PS5 Pro, AMD", of_card("fsr")), ("PS5 Pro, Intel", of_card("xess"))];
+        let mut rt = list("PS5_PRO_RT");
+        rt.extend(pro.iter().filter(|(key, _)| !list("PS5_PRO_RT").iter().any(|(own, _)| own == key)));
+        presets.push(("PS5 Pro RT", rt));
         for (name, mut own) in [("Series X", list("SERIES_X_TEXTURES")), ("Series S", vec![("ray_reconstruction", "off")])] {
             own.push(("upscaler_mode", if name == "Series X" { "quality" } else { "balanced" }));
             let rest: Vec<_> = pro.iter().filter(|(k, _)| *k != "upscaler" && !own.iter().any(|(o, _)| o == k)).map(|&(k, _)| (k, "default")).collect();
@@ -1445,7 +2254,7 @@ mod tests {
                     Target::Field { at, .. } => {
                         // (Whatever the engine has there by itself, the preset's value is not held back.)
                         for own in [0.0, 1.0, 3.0] {
-                            assert!(wants.is_none() || counts(o.def.key, wants, own) == wants, "{name}: {key} = {value} is held back");
+                            assert!(wants.is_none() || counts(o.def.key, wants, own, None) == wants, "{name}: {key} = {value} is held back");
                         }
                         format!("the engine's settings, {at:#x}")
                     }
@@ -1584,6 +2393,169 @@ mod tests {
         }
     }
 
+    /// The size the block has after two applies of settings with `resolution = 2560x1440` and `rest`, and the lens flares' divisor.
+    fn applied(rest: &str, settled: Option<(u32, u32)>) -> ((u32, u32), f64) {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let mut all = opts(rest);
+        let resolution = opt(&mut all, "resolution");
+        resolution.env = meant(resolution.def, "2560x1440");
+        let target = resolution.def.target;
+        let flares = setting("lens_flares_screen_res_div_exponent").target;
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: settled, changed: Vec::new() };
+        // SAFETY: a block of this test's.
+        unsafe {
+            for _ in 0..2 {
+                block.takes(target, size(1920, 1080));
+                block.takes(flares, 2.0);
+                applying(&mut s, block);
+                // The engine's own size is kept, not the one that went over it.
+                assert_eq!(opt(&mut s.opts, "resolution").own, Some(size(1920, 1080)));
+            }
+            let (w, h) = size_of(block.has(target).unwrap());
+            assert_eq!(s.output, Some((w, h)));
+            ((w, h), block.has(flares).unwrap())
+        }
+    }
+
+    #[test]
+    fn the_settled_size_is_not_undone_by_the_bare_resolution() {
+        assert_eq!(applied("", None).0, (2560, 1440));
+        if std::env::var_os("LARP_CONSOLE").is_none() {
+            assert_eq!(applied("aspect_ratio = 21:9\n", None).0, (3440, 1440));
+            assert_eq!(applied("supersampling = 1.5\n", None).0, (3840, 2160));
+        }
+        // As `LARP_ULTRAWIDE=1` settles it: a size that `resolution` does not name.
+        assert_eq!(applied("", Some((3440, 1440))).0, (3440, 1440));
+    }
+
+    #[test]
+    fn the_lens_flares_are_held_by_the_size_of_the_first_apply() {
+        if std::env::var_os("LARP_LENS_FLARES_ABOVE_RETAIL").is_none() {
+            // (3840x2160 is held at 3 even without an external upscaler; 2560x1440 without one stays at 2.)
+            assert_eq!(applied("upscaler = off\n", Some((3840, 2160))).1, 3.0);
+            assert_eq!(applied("upscaler = off\n", None).1, 2.0);
+        }
+    }
+
+    /// The engine's first settings are enough: nothing has to be opened or picked for a saved distance to count.
+    #[test]
+    fn a_saved_distance_counts_with_the_engines_first_settings() {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let Target::Field { at, kind } = setting("lod_scale").target else { panic!() };
+        // (Whatever the environment of the test says.)
+        for (scale, own_lod, wanted) in [(Some(0.7), None, Some(0.7)), (Some(1.5), None, Some(1.5)), (Some(0.7), Some(2.0), Some(2.0)), (Some(1.0), None, None), (None, None, None)] {
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new() };
+            opt(&mut s.opts, "draw_scale").env = scale;
+            opt(&mut s.opts, "lod_scale").env = own_lod;
+            assert_eq!(distance(&s.opts, scale), own_lod, "the engine's own is not known yet");
+            // SAFETY: a block of this test's.
+            let has = unsafe {
+                block.put(at, kind, 1.0);
+                applying(&mut s, block);
+                block.get(at, kind)
+            };
+            let got = distance(&s.opts, scale);
+            assert_eq!(got.map(|v| v as f32), wanted.map(|v: f64| v as f32));
+            // The world's scale is what the engine copies out of its settings by itself.
+            assert_eq!(has as f32, wanted.unwrap_or(1.0) as f32);
+        }
+    }
+
+    #[test]
+    #[ignore = "run with LARP_DRAW_TEXTURE_DISTANCE=0 to verify the original INI and distance rules"]
+    fn draw_texture_rollback_keeps_the_old_file_and_block_rules() {
+        let key = "tex_lod_scale_global";
+        assert_eq!(at_distance(key, 1.0, 1.5), None);
+        assert_eq!(at_distance("lod_scale", 1.0, 1.5), Some(1.5));
+        for (ini, expected) in [("2", Some(2.0)), ("3", None), ("2\n[untested]\ntex_lod_scale_global = default", None)] {
+            assert_eq!(opt(&mut opts(&format!("[picture]\n{key}={ini}")), key).value(), expected);
+        }
+    }
+
+    #[test]
+    fn texture_distance_uses_only_near_fields_and_their_own_bounds() {
+        let near = ["global", "buildings", "objects", "hd", "orphan_hd", "mat_high"];
+        for def in SETTINGS.iter().filter(|d| d.key.starts_with("tex_lod_scale_")) {
+            let key = def.key;
+            let base = if key == "tex_lod_scale_mat_high" { 0.25 } else { 1.0 };
+            assert_eq!(at_distance(key, base, 1.0), None);
+            assert_eq!(at_distance(key, 0.0, 1.5), None);
+            if near.contains(&key.trim_start_matches("tex_lod_scale_")) {
+                assert_eq!(at_distance(key, base, 1.5), Some(base * 1.5), "{key}");
+                assert_eq!(at_distance(key, base, 0.2), Some(base * 0.25), "{key}");
+                assert_eq!(at_distance(key, base * 3.0, 1.5), Some(base * 4.0), "{key}");
+            } else {
+                assert_eq!(at_distance(key, base, 1.5), None, "{key}");
+                assert_eq!(at_distance(key, base, 0.5), None, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn texture_distance_follows_live_changes_without_compounding_or_overriding_explicit_fields() {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let ini = "[picture]\ndraw_scale = 150%\ntex_lod_scale_global = 3\n[untested]\ntex_lod_scale_global = default\ntex_lod_scale_objects = 2";
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(ini), output: None, changed: vec![] };
+        let pick = |s: &mut State, key: &'static str, text| {
+            assert!(opt(&mut s.opts, key).select(choice(setting(key), text).unwrap()));
+            s.changed.push(key);
+        };
+        // SAFETY: a full test block, at the retail offsets for global, high, medium, buildings, objects, HD, orphan HD and distant.
+        unsafe {
+            let fields = [0x528, 0x52c, 0x530, 0x538, 0x53c, 0x540, 0x544, 0x548];
+            let values = || fields.map(|at| block.get(at, Kind::F32));
+            let original = [1.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0, 2.0];
+            for (at, v) in fields.into_iter().zip(original) {
+                block.put(at, Kind::F32, v);
+            }
+            for _ in 0..2 {
+                applying(&mut s, block);
+                assert_eq!(values(), [3.0, 0.375, 0.5, 1.5, 2.0, 1.5, 1.5, 2.0]);
+            }
+            pick(&mut s, "draw_scale", "50%");
+            changing(&mut s, block);
+            assert_eq!(values(), [3.0, 0.125, 0.5, 0.5, 2.0, 0.5, 0.5, 2.0]);
+            pick(&mut s, "tex_lod_scale_global", "default");
+            changing(&mut s, block);
+            assert_eq!(values()[0], 0.5);
+            pick(&mut s, "draw_scale", "default");
+            pick(&mut s, "tex_lod_scale_objects", "default");
+            changing(&mut s, block);
+            assert_eq!(values(), original);
+        }
+    }
+
+    #[test]
+    fn texture_distance_ini_accepts_either_section_and_finite_in_range_numbers() {
+        let key = "tex_lod_scale_global";
+        let read = |text: &str| opt(&mut opts(text), key).value();
+        for section in ["picture", "untested"] {
+            for (text, expected) in [("2", Some(2.0)), ("1.375", Some(1.375)), ("4", Some(4.0)), ("4.5", None), ("0.2", None), ("NaN", None), ("inf", None)] {
+                assert_eq!(read(&format!("[{section}]\n{key} = {text} ; comment")), expected);
+            }
+        }
+        assert_eq!(read(&format!("{key}=3\n{key}=2\n{key}=oops")), Some(2.0));
+        assert_eq!(read(&format!("{key}=2\n{key}=1.25")), Some(1.25));
+        assert_eq!(opt(&mut opts("tex_lod_scale_lod=3.125"), "tex_lod_scale_lod").value(), None);
+    }
+
+    #[test]
+    fn texture_distance_menu_reset_clears_duplicate_overrides_across_sections() {
+        let key = "tex_lod_scale_global";
+        let path = std::env::temp_dir().join(format!("tequila-texture-{}.ini", std::process::id()));
+        let text = format!("\u{feff}[picture]\r\n{key} = 2 ; custom\r\n[untested]\r\n{key} = default\r\n");
+        assert_eq!(opt(&mut opts(&text), key).value(), Some(2.0));
+        std::fs::write(&path, &text).unwrap();
+        keep(&path, setting(key), "default").unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved, text.replacen(key, &format!("; {key}"), 1));
+        assert_eq!(opt(&mut opts(&saved), key).value(), None);
+    }
+
     #[test]
     fn a_change_goes_into_a_copy_of_what_the_engine_has() {
         let at = |key: &str| match setting(key).target {
@@ -1614,7 +2586,7 @@ mod tests {
         };
         pick(&mut s, "frame_rate", "default");
         assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
-        // How far things are drawn is three fields, except what the player has set by itself.
+        // An explicit choice wins over draw distance.
         pick(&mut s, "draw_scale", "50%");
         pick(&mut s, "small_cull_threshold", "4");
         turn(&mut s);
@@ -1624,6 +2596,78 @@ mod tests {
         turn(&mut s);
         assert_eq!((get("lod_scale"), get("small_cull_threshold")), (1.0, 1.0));
         assert!(s.changed.is_empty());
+    }
+
+    /// The launcher's Auto leaves the line out, this menu writes `default`: either way the engine's own switch is not touched.
+    #[test]
+    fn motion_blur_on_auto_is_the_engines_own() {
+        for (line, value) in [("", None), ("motion_blur = default", None), ("motion_blur = off", Some(0.0)), ("motion_blur = on", Some(1.0))] {
+            let mut all = opts(line);
+            let blur = opt(&mut all, "motion_blur");
+            assert_eq!(blur.value(), value, "{line}");
+            for own in [None, Some(0.0), Some(1.0)] {
+                assert_eq!(held::held("motion_blur", blur.value(), own), value, "{line}, {own:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn f7_leaves_a_forced_camera_and_its_saved_choice_alone() {
+        let mut all = opts("first_person = on");
+        let camera = opt(&mut all, "first_person");
+        let saved = camera.pick;
+        for forced in [1.0, 0.0] {
+            camera.env = Some(forced);
+            assert_eq!(f7_pick(camera, forced == 0.0), Err("Set by LARP_FIRST_PERSON"));
+            assert_eq!((camera.pick, camera.running, camera.value()), (saved, saved, Some(forced)));
+        }
+        camera.env = None;
+        f7_pick(camera, false).unwrap();
+        assert_ne!(camera.pick, saved);
+        assert_eq!(camera.value(), Some(0.0));
+    }
+
+    #[test]
+    fn a_hotkey_acts_once_for_each_press_and_never_for_one_a_menu_had() {
+        let key = Hotkey::new();
+        let look = |down, ours| key.pressed(down, || ours);
+        assert_eq!([look(false, true), look(true, true), look(true, true), look(false, true), look(true, true)], [false, true, false, false, true]);
+        look(false, true);
+        // Pressed in a menu or another window and still held as that closes.
+        assert_eq!([look(true, false), look(true, true), look(false, true), look(true, true)], [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_log_says_what_is_asked_of_dlss() {
+        let all = opts("ray_reconstruction = on\nrr_preset = f\ndlss_preset = k");
+        assert_eq!(dlss_state(&all), "ray_reconstruction = on, rr_preset = f, dlss_preset = k, beer_rr = default");
+        let nr = opts("nr_style = 1\nnr_preset = 2");
+        assert_eq!(opt(&mut nr.into_iter().collect::<Vec<_>>(), "nr_style").value(), Some(1.0));
+        let mut nr = opts("nr_style = Style 3\nnr_preset = 3");
+        assert_eq!(opt(&mut nr, "nr_style").value(), Some(3.0));
+        assert_eq!(opt(&mut nr, "nr_preset").value(), Some(3.0));
+        // (The presets by the names the menus show.)
+        for (word, number) in [("auto", 0.0), ("A", 1.0), ("b", 2.0)] {
+            assert_eq!(opt(&mut opts(&format!("nr_preset = {word}")), "nr_preset").value(), Some(number), "{word}");
+        }
+    }
+
+    #[test]
+    fn native_fog_filter_takes_precedence_over_darner() {
+        let native = "LARP_FOG_FILTER";
+        let darner = "DARNER_FOG_FILTER";
+        assert_eq!(variable_for(native, |_| false), native);
+        assert_eq!(variable_for(native, |key| key == darner), darner);
+        assert_eq!(variable_for(native, |_| true), native);
+    }
+
+    #[test]
+    fn native_rr_override_takes_precedence_over_classic() {
+        let native = setting("rr_preset").env.unwrap();
+        let classic = "LARP_RR_PRESET";
+        assert_eq!(variable_for(native, |_| true), "LARP_DLSS_RR_PRESET");
+        assert_eq!(variable_for(native, |name| name == classic), classic);
+        assert_eq!(variable_for("LARP_DLSS_PRESET", |name| name == classic), "LARP_DLSS_PRESET");
     }
 
     #[test]
@@ -1659,6 +2703,39 @@ mod tests {
         assert_eq!(start(), (None, Some(1.0)));
         assert!(std::fs::read_to_string(&path).unwrap().contains("vignette = on"));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_press_of_the_overlays_key_is_not_kept_where_the_environment_says_the_mode() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-overlay-env-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let text = "[picture]\noverlay_mode = simple\n";
+        std::fs::write(&path, text).unwrap();
+        let mut all = opts(text);
+        opt(&mut all, "overlay_mode").env = Some(3.0);
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        keep_overlay_mode(0);
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "overlay_mode").pick, Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        *state() = None;
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn dolby_vision_compatibility_is_off_until_chosen_and_takes_its_three_words() {
+        use crate::render::hdr::dolby::Mode;
+        let of = setting("dolby_vision");
+        assert_eq!((of.env, of.target.layer_default()), (Some("LARP_DOLBY_VISION"), Some("off")));
+        assert_eq!(Mode::of(None), Mode::Off);
+        for (text, mode) in [("off", Mode::Off), (" AUTO ", Mode::Auto), ("on", Mode::On), ("0", Mode::Off), ("1", Mode::On)] {
+            assert_eq!(Mode::of(meant(of, text)), mode, "{text}");
+            assert!(meant(of, text).is_some(), "{text}");
+        }
+        for text in ["", "lldv", "3"] {
+            assert_eq!(meant(of, text), None, "{text:?}");
+        }
     }
 
     #[test]

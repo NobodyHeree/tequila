@@ -15,13 +15,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
-/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F1, F3, F7, F9 and F10 are not among them, which are
-/// the program's own (the settings, the figures' panel, first person, that panel's sizes, the settings again).
+/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F1, F9 and F10 are not among them, which are
+/// the program's own (the settings, the sizes of the figures' panel, the settings again); for F3 and F7 see [`is_games`].
 const GAME_KEYS: Keys = {
     let mut keys = MOUSE;
     let mut vk = 0x08;
     while vk < 0xFF {
-        if !matches!(vk, 0x10..=0x12 | 0x70 | 0x72 | 0x76 | 0x78 | 0x79) {
+        if !matches!(vk, 0x10..=0x12 | 0x70 | 0x78 | 0x79) {
             keys.insert(vk);
         }
         vk += 1;
@@ -199,7 +199,7 @@ static ASKED: Mutex<Asked> = Mutex::new(Asked::NEW);
 static LATCH: Mutex<Latch> = Mutex::new(Latch::NEW);
 /// The window lost the focus since the last frame.
 static UNFOCUSED: AtomicBool = AtomicBool::new(false);
-/// What the frame being made is given.
+/// What the frame being made is given (filtered by `mnk::refused()`).
 static HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn asked() -> MutexGuard<'static, Asked> {
@@ -221,27 +221,58 @@ pub(crate) fn window() -> Option<HWND> {
     }
 }
 
+/// Whether the game may be given this key now. F3 (neural rendering, the figures' panel) and F7 (first person) only while a control is on them.
+fn is_games(vk: u8) -> bool {
+    GAME_KEYS.has(vk) && (!matches!(vk, 0x72 | 0x76) || crate::mnk::control_on(vk))
+}
+
 /// What is down now, for the game.
 pub(crate) fn down() -> Keys {
     // SAFETY: a plain query.
-    asked().down(|vk| unsafe { GetAsyncKeyState(vk.into()) } < 0)
+    asked().down(|vk| is_games(vk) && unsafe { GetAsyncKeyState(vk.into()) } < 0)
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.
-pub(crate) fn frame(down: Keys, keep: Keep) -> Keys {
+/// The host keyboard stays intact for plugins. Menu keys are removed from
+/// the mapped keyboard here and from the game's raw table after the plugins.
+/// When mnk::refused() is true,
+/// `filtered_for_mnk` is empty so Tequila's pad-mapper stays off, while
+/// `raw_for_keyboard` still carries raw keyboard keys for `KEY_TABLES` and the
+/// `GameInput` shim.
+pub(crate) fn frame_with_raw(down: Keys, keep: Keep, reserved: Keys) -> (Keys, Keys) {
     // SAFETY: a plain query. After `down` was read, so that no press in it is younger than this.
     let now = unsafe { GetTickCount() };
-    let mut held = latch().frame(down, now, keep);
+    let mut raw = {
+        let mut latch = latch();
+        let raw = latch.frame(down, now, keep);
+        latch.forget(reserved);
+        raw
+    };
     if !crate::ways::on("game_keyboard") {
-        held = held.and(MOUSE);
+        raw = raw.and(MOUSE);
     }
-    if crate::mnk::refused() {
-        held = Keys::default();
-    }
+    let held = if crate::mnk::refused() { Keys::default() } else { raw.without(reserved) };
     for (word, bits) in HELD.iter().zip(held.0) {
         word.store(bits, Relaxed);
     }
-    held
+    (raw, held)
+}
+
+/// Keys that a panel beside the running game has now.
+static PANELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// These keys do nothing in the game until it is said again: a small panel of ours has them while the game goes on. (None: all are the game's.)
+pub fn keep_from_game(keys: &[u8]) {
+    let mut all = Keys::default();
+    keys.iter().for_each(|&vk| all.insert(vk));
+    for (word, bits) in PANELS.iter().zip(all.0) {
+        word.store(bits, Relaxed);
+    }
+}
+
+/// The keys of [`keep_from_game`].
+pub(crate) fn of_panels() -> Keys {
+    Keys(std::array::from_fn(|i| PANELS[i].load(Relaxed)))
 }
 
 /// What the frame being made was given.
@@ -276,7 +307,7 @@ pub(crate) fn was_unfocused() -> bool {
 }
 
 /// The key of a message, with its side.
-fn key(vk: u8, lparam: isize) -> u8 {
+pub(crate) fn key(vk: u8, lparam: isize) -> u8 {
     let extended = lparam & 1 << 24 != 0;
     match vk {
         0x10 if (lparam >> 16) & 0xFF == 0x36 => 0xA1,
@@ -291,7 +322,7 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
     match message {
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             let vk = key(wparam as u8, lparam);
-            if GAME_KEYS.has(vk) {
+            if is_games(vk) {
                 asked().known.insert(vk);
                 // Only a key that was up before: one held down repeats itself.
                 if lparam & 1 << 30 == 0 && !crate::held_out() {
@@ -346,12 +377,16 @@ mod tests {
     }
 
     #[test]
-    fn no_key_reaches_the_game_with_keyboard_and_mouse_off() {
-        const THIS: &str = concat!(module_path!(), "::no_key_reaches_the_game_with_keyboard_and_mouse_off");
+    fn raw_keys_survive_when_keyboard_to_pad_mapping_is_off() {
+        const THIS: &str = concat!(module_path!(), "::raw_keys_survive_when_keyboard_to_pad_mapping_is_off");
         for switch in ["0", "1"] {
             if crate::alone(THIS, &[("LARP_MNK", &switch)]) {
                 let on = std::env::var("LARP_MNK").is_ok_and(|v| v == "1");
-                assert_eq!(frame(keys(&[b'W', 0x01]), ALL).is_empty(), !on);
+                let down = keys(&[b'W', 0x01]);
+                let (raw, mapped) = frame_with_raw(down, ALL, Keys::default());
+                assert_eq!(raw.without(MOUSE), keys(b"W"));
+                assert_eq!(mapped, if on { down } else { Keys::default() });
+                assert_eq!(held(), mapped);
                 return;
             }
         }
@@ -530,10 +565,24 @@ mod tests {
             assert!(count.get() <= 16 + 5);
         }
         assert_eq!(seen.get(), GAME_KEYS);
-        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x72, 0x76, 0x78, 0x79, 0xFF] {
+        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x78, 0x79, 0xFF] {
             assert!(!GAME_KEYS.has(vk));
         }
-        assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 8);
+        assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 6);
+    }
+
+    #[test]
+    fn f3_and_f7_are_the_games_only_with_a_control_on_them() {
+        const THIS: &str = concat!(module_path!(), "::f3_and_f7_are_the_games_only_with_a_control_on_them");
+        let ini = std::env::temp_dir().join(format!("tequila-f3-{}.ini", std::process::id()));
+        // F7 has nothing to do at all then, and is not the game's for that.
+        std::fs::write(&ini, "MoveUp = W\nRS = F3\nToggleFirstPerson = F4\n").unwrap();
+        if crate::alone(THIS, &[("LARP_MNK", &"1"), ("LARP_MNK_BINDINGS", &ini)]) {
+            assert_eq!([0x72, 0x73, 0x74, 0x76, 0x79].map(is_games), [true, true, true, false, false]);
+            return;
+        }
+        std::fs::remove_file(ini).unwrap();
+        assert_eq!([0x72, 0x76].map(is_games), [false; 2], "the usual file has none on them");
     }
 
     #[test]

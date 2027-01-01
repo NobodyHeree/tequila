@@ -13,12 +13,16 @@ pub mod aim;
 mod band;
 mod chord_gate;
 mod controls_ini;
+mod create_tap;
+mod ds4_audio;
 mod engine;
 mod feedback;
 mod feel;
 pub mod flight;
 mod frame;
+mod gameinput_shim;
 mod generic;
+mod gin_feel;
 mod haptics;
 pub mod hotkeys;
 pub mod impulse;
@@ -26,6 +30,7 @@ mod joined;
 mod keys;
 pub mod layouts;
 mod linearlook;
+mod mapmark;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
@@ -41,6 +46,8 @@ mod program_tests;
 mod prompts;
 mod ps5_trigger;
 mod rumble;
+mod sbc;
+mod scopelook;
 mod script;
 mod sdl;
 mod stadia;
@@ -54,6 +61,7 @@ mod xbox_led;
 mod xinput;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use larp_loader::LoadedImage;
@@ -61,10 +69,78 @@ use larp_loader::LoadedImage;
 use feedback::Feedback;
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
 pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
+pub use engine::{bind_gameinput, refresh_truekeys_pad_calls};
 pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_db as set_haptics_gain_db, set_speaker_gain_db};
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
+// The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it, live from the menus.
+pub use frame::set_background_pads;
+pub use keys::keep_from_game;
+pub use hotkeys::{chord_buttons, chord_text, menu_chord, set_capturing_chord, set_menu_chord};
+pub use gin_feel::set_boost as set_haptics_boost;
+pub use ps5_trigger::set_trigger_boost;
+pub use touchpad::{set_mode as set_touchpad, set_speed as set_touch_speed};
 pub use xbox_led::set_other_light;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
+
+// FasterMP owns F8 and F9 only for this process and only if both DLLs loaded.
+static MOD_KEYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn reserve_mod_key(f: u8) {
+    if (2..=12).contains(&f) { MOD_KEYS.fetch_or(1 << f, Ordering::Release); }
+}
+pub fn mod_key(vk: usize) -> bool {
+    (0x71..=0x7b).contains(&vk) && MOD_KEYS.load(Ordering::Acquire) & (1 << (vk-0x6f)) != 0
+}
+
+static FASTERMP: OnceLock<()> = OnceLock::new();
+
+pub fn use_fastermp_keys() {
+    let _ = FASTERMP.set(());
+}
+
+pub fn fastermp_keys() -> bool {
+    FASTERMP.get().is_some()
+}
+
+/// External input mods whose cursor lock / look-hook ownership we cooperate with.
+pub const EXTERNAL_INPUT_MODS: &[&str] = &[
+    "native_input.dll",
+    "truekeys.dll",
+    "truekey.dll",
+    "truekeys.asi",
+    "truekey.asi",
+    "native-truekeys.dll",
+    "native_truekeys.dll",
+];
+
+static EXTERNAL_INPUT_MOD: AtomicBool = AtomicBool::new(false);
+/// Records that an external input mod (e.g. `native_input.dll`, `TrueKey.dll`) was loaded.
+pub fn note_external_input_mod(name: &str) {
+    if !EXTERNAL_INPUT_MOD.swap(true, Ordering::Release) {
+        tracing::info!(mod_name = name, "input: external input mod detected");
+    }
+}
+
+/// Returns `true` when an external input mod was recorded via [`note_external_input_mod`].
+fn external_input_mod() -> bool {
+    EXTERNAL_INPUT_MOD.load(Ordering::Acquire)
+}
+
+static TRUEKEYS: AtomicBool = AtomicBool::new(false);
+
+/// The keyboard and the mouse are TrueKeys' (`why`: how that is known). Ours are as with `Enabled = 0` in `bindings.ini`, which its own README asks of
+/// a host: no pad made of keys, no actions, no look, no key caps. Before [`install`], and before anything here reads the bindings.
+pub fn yield_to_truekeys(why: &str) {
+    note_external_input_mod("TrueKeys");
+    if !TRUEKEYS.swap(true, Ordering::Release) {
+        tracing::info!("input: Tequila's own mouse and keyboard are off, TrueKeys has them ({why}); LARP_TRUEKEYS=0 gives them back");
+    }
+    engine::refresh_truekeys_pad_calls();
+}
+
+/// Whether [`yield_to_truekeys`] was said.
+pub fn truekeys() -> bool {
+    TRUEKEYS.load(Ordering::Acquire)
+}
 
 /// The one build of the game that this is made for (BLAKE3).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -132,6 +208,11 @@ pub fn last_pad_used() -> Option<bool> {
     }
 }
 
+/// Records keyboard or mouse activity handled directly by a panel.
+pub fn note_keyboard_mouse() {
+    pad::note_input(pad::LastInput::KeyboardMouse);
+}
+
 static HOST: OnceLock<Host> = OnceLock::new();
 
 fn controls_ready() -> bool {
@@ -196,15 +277,25 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     frame::watch();
     // SAFETY: the caller's promise; each compares the program's code before it changes any.
     unsafe {
-        prompts::install(&image);
+        if !truekeys() { prompts::install(&image); }
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);
-        mouselook::install_asked(base);
-        linearlook::install(base, image.info().size_of_image as usize);
-        vehicle::install(base);
-        native_actions::install(base);
+        mapmark::install(base);
+        if !truekeys() {
+            mouselook::install_asked(base);
+            linearlook::install(base, image.info().size_of_image as usize);
+            if mouselook::installed() {
+                scopelook::install(base, image.info().size_of_image as usize);
+            }
+            vehicle::install(base);
+            native_actions::install(base);
+        }
     }
-    tracing::info!("input: pads, keyboard and mouse are ours");
+    if truekeys() {
+        tracing::info!("input: TrueKeys owns keyboard, mouse and prompts; Tequila keeps pads");
+    } else {
+        tracing::info!("input: pads, keyboard and mouse are ours");
+    }
     Ok(())
 }
 
@@ -219,6 +310,7 @@ pub fn window_message(window: isize, message: u32, wparam: usize, lparam: isize)
     survived(&ONCE, "a message of the window's was not understood", || {
         ways::window_message(message, wparam);
         keys::window_message(message, wparam, lparam);
+        frame::window_message(message, lparam);
         mnk::window_message(window as _, message, wparam, lparam)
     })?
 }
@@ -250,6 +342,11 @@ pub fn answer_start_screen(on: bool) {
     frame::answer_start_screen(on);
 }
 
+/// Arms a one-shot virtual pad claim so Fast Startup can bind Player 0's pad without a simulated press.
+pub fn claim_virtual_pad() {
+    engine::claim_virtual_pad();
+}
+
 /// The pad shortcut must work even when the mouse hooks are disabled.
 fn playing() -> bool {
     // SAFETY: installed for the verified title, on its input thread.
@@ -268,26 +365,24 @@ pub fn paused() -> bool {
     HOST.get().is_some_and(|host| unsafe { mouselook::paused(host.image.base()) })
 }
 
+/// Whether the title's Photo Mode is currently active.
+pub fn photo_mode() -> bool {
+    // SAFETY: the host owns the verified retail image until the program exits.
+    HOST.get().is_some_and(|host| unsafe { mouselook::photo_mode(host.image.base()) })
+}
+
 /// Whether somebody presses something this very moment, whatever the frames do. (While they go on, [`untouched_for`] says it.)
 pub fn stirs() -> bool {
     frame::stirs()
 }
 
-/// What stands in the game's address slot for the library's one function. Nothing of the engine's calls it any more. If something does, the log
-/// says so, and the engine stops at once: it has no way to go on without the library.
+/// Imports still to bind. If a mod could have chained the shim during startup,
+/// leave its slot alone when the rest of the imports are filled.
 pub fn imports() -> Vec<(&'static str, &'static str, usize)> {
-    vec![("gameinput.dll", "#1", no_library as *const () as usize)]
-}
-
-extern "system" fn no_library(library: *mut usize) -> i32 {
-    const NOT_THERE: i32 = 0x8000_4001_u32 as i32;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| tracing::error!("input: the engine asked for the console's controller library, which is not here"));
-    if !library.is_null() {
-        // SAFETY: the caller's place for the library's object.
-        unsafe { library.write(0) };
+    if engine::game_input_slot_fn().is_some() {
+        return Vec::new();
     }
-    NOT_THERE
+    vec![("gameinput.dll", "#1", gameinput_shim::game_input_create as *const () as usize)]
 }
 
 /// The end: motors off, the pads' light as it was, triggers released, and nothing turns them on again, whatever the game still asks for. For every
@@ -327,14 +422,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_library_is_not_there() {
+    fn imports_exposes_gameinput_shim() {
         let [(library, function, address)] = imports()[..] else { panic!("one function") };
         assert_eq!((library, function), ("gameinput.dll", "#1"));
-        assert_ne!(address, 0);
-        let mut object = 5;
-        assert!(no_library(&mut object) < 0);
-        assert_eq!(object, 0);
-        assert!(no_library(std::ptr::null_mut()) < 0);
+        assert_eq!(address, gameinput_shim::game_input_create as *const () as usize);
+        let mut object = std::ptr::null();
+        assert_eq!(unsafe { gameinput_shim::game_input_create(&mut object) }, gameinput_shim::S_OK);
+        assert!(!object.is_null());
+        assert!(unsafe { gameinput_shim::game_input_create(std::ptr::null_mut()) } < 0);
+    }
+
+    #[test]
+    fn external_input_mod_list_matches_supported_names() {
+        for name in ["native_input.dll", "truekeys.dll", "truekey.dll", "truekeys.asi", "truekey.asi", "native-truekeys.dll", "native_truekeys.dll"] {
+            assert!(EXTERNAL_INPUT_MODS.contains(&name), "missing {name}");
+        }
+    }
+
+    /// TrueKeys has the keyboard and the mouse: ours are as with `Enabled = 0`, and nothing is written for them.
+    #[test]
+    fn truekeys_turns_ours_off() {
+        let ini = std::env::temp_dir().join(format!("tequila-truekeys-{}.ini", std::process::id()));
+        if !alone(concat!(module_path!(), "::truekeys_turns_ours_off"), &[("LARP_MNK", &"1"), ("LARP_MNK_BINDINGS", &ini)]) {
+            assert!(!ini.exists());
+            return;
+        }
+        assert!(!truekeys() && !external_input_mod());
+        yield_to_truekeys("a test");
+        assert!(truekeys() && external_input_mod());
+        assert!(!mnk::enabled() && !mnk::refused());
+        assert!(mnk::aim_settings().is_none() && mnk::vehicle_settings().is_none() && mnk::native_action_settings().is_none());
     }
 
     #[test]

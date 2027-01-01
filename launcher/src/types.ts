@@ -1,8 +1,26 @@
+export type PathTracing = 'off' | 'lite' | 'full'
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab =
+  | 'graphics'
+  | 'upscaling'
+  | 'raytracing'
+  | 'hdrfx'
+  | 'world'
+  | 'interface'
+  | 'sound'
+  | 'keybinds'
+  | 'game'
+  | 'advanced'
+  | 'debug'
+/** An output of Windows': its name for it, and the one people see. */
+export interface AudioOutput {
+  id: string
+  name: string
+}
+
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -23,18 +41,39 @@ export interface LaunchOptions {
   engine: string
   console: string
   resolution: string
+  /** Target monitor index (`"default"` or `"1"`..=`"16"`, passed via `LARP_DISPLAY`). */
+  display: string
   skipIntro: boolean
+  fastStartup: boolean
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
   texturePolicy: string | null
   quadPrewarm: boolean
   rainBarriers: string | null
+  amdFoliageFix: boolean
+  /** Native with DLSS or DLAA. On by default. */
+  fineHair: boolean
+  rdna2ShadowFix: boolean
+  /** Native's early texture trimming. Off by default. */
+  memoryGovernor: boolean
+  fsrFgMotion: boolean
+  waterSparkles: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
+  rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
+  /** Water in Ray Reconstruction's inputs. Off by default. */
+  rrWater: boolean
+  /** What the DLSS INT8 package generates frames with: `dlss` or `xess`. */
+  dlssInt8FgEngine: string
   rt: string
+  rrForce: boolean
+  /** Stricter texture pacing in Native. Off is the usual pacing, not none. */
+  smoothTurns: boolean
+  /** Native: fill gaps at camera cuts with DLSS frame generation. */
+  fgFillGaps: boolean
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string
@@ -46,18 +85,29 @@ export interface LaunchOptions {
   trophyPlace: string
   trophyVolume: string
   keyboardMouse: boolean
+  /** A combination of controller buttons opens and closes the native menu. Off by default. */
+  padMenu: boolean
+  /** Such as `LB+RB`, or empty. */
+  padMenuChord: string
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  steadyLight: boolean
+  /** The Debug tab's text, one variable to a line. */
+  debugVars: string
+  rtFarObjects: boolean
+  consoleDetail: boolean
+  sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
   xboxLed: string
+  xboxTriggers: boolean
   dsHaptics: boolean
-  dsSpeaker: boolean
-  dsPoliceRadio: boolean
+  dsSpeaker: 'off' | 'police' | 'all'
+  dsPhoneCalls: boolean
   dsPs5Feel: string
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null
@@ -65,8 +115,20 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
+  xemfgStandalone: boolean
+  /** The 3× or 4× of Frame Generation that XeMFG holds at 2×, for the time after it. Empty: none. */
+  fgBeforeXemfg: string
+  /** OptiScaler v10 + dlssg-to-xefg + Intel XeSS Multi-Frame Generation (2×–6×) for RTX 20/30. */
+  optiscalerXefg: boolean
+  /** Multiplier for OptiScaler + dlssg-to-xefg MFG (2..=6). */
+  optiscalerXefgMultiplier: number
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
+  /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
+  frameCap: string
+  /** Updates may also be the pre-release builds of Ememas07/tequila. Opt-in. */
+  allowDevUpdates: boolean
 }
 
 export interface Theme {
@@ -79,6 +141,7 @@ export interface DiscordRpcConfig {
   clientId: string
   configUrl?: string
   showActivity: boolean
+  showPlaytime?: boolean
 }
 
 export interface DiscordRpcStatus {
@@ -101,7 +164,9 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  language?: string
   discord?: DiscordRpcConfig
+  showPlaytime?: boolean
 }
 
 export interface Definition {
@@ -114,6 +179,15 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface Playtime {
+  totalSeconds: number
+  sessions: number
+  lastPlayedAt: number | null
+  lastSessionSeconds: number
+  activeSessionSeconds: number | null
+  sessionStartedAtMs: number | null
+}
+
 export interface Bootstrap {
   appVersion: string
   config: Config
@@ -121,6 +195,31 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  playtime: Playtime
+  autoPlay?: boolean
+}
+
+export interface ReleaseEntry {
+  tag: string
+  version: string
+  name: string
+  publishedAt: string
+  prerelease: boolean
+  assetUrl: string
+  assetSize: number
+  checksumsUrl: string
+  source: string
+  isCurrent: boolean
+  isNewer: boolean
+  /** A release candidate, by its tag. */
+  candidate: boolean
+}
+
+export interface LaunchCommandPreview {
+  executable: string
+  args: string[]
+  env: [string, string][]
+  formatted: string
 }
 
 export interface UpdateInfo {
@@ -158,15 +257,27 @@ export interface SupportBundle {
   savedTo: string
 }
 
+export interface MonitorInfo {
+  index: number
+  name: string
+  width: number
+  height: number
+  primary: boolean
+}
+
 export interface Hardware {
   displayWidth: number | null
   displayHeight: number | null
+  monitors: MonitorInfo[]
   gpu: string | null
+  vendorId: number | null
   vramBytes: number | null
   vramBudgetBytes: number | null
   ramBytes: number | null
   logicalCores: number
   os: string
+  developerModeTip: boolean
+  smtTip: { cores: number; logical: number } | null
   cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
   cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
   cpuProfiles: CpuProfile[]
@@ -217,6 +328,8 @@ export interface Package {
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
+  /** Files only an option of the package needs that are not there. */
+  extras: string[]
 }
 
 export interface RuntimeProgress {
@@ -280,12 +393,23 @@ export interface NativeState {
   freeBytes: number | null
 }
 
+/** What "Clear Shader Cache" deleted. */
+export interface ClearedShaders {
+  removedFiles: number
+  freedBytes: number
+  locations: string[]
+  /** Files another program holds, which stay. */
+  failedFiles: number
+}
+
 /** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */
 export interface MfgStatus {
   found: boolean
   path: string | null
   /** NVIDIA Streamline is there, without which a start does not use the file. */
   streamline: boolean
+  /** Intel's XeSS FG pair is installed and discoverable for XeMFG standalone. */
+  xessPair: boolean
 }
 
 export interface SetupCheck {
@@ -345,14 +469,14 @@ export interface SaveSource {
   newest: number
 }
 
-export interface VodkaImportOptions {
+export interface VkImportOptions {
   saves: boolean
   settings: boolean
   bindings: boolean
   launcherOptions: boolean
 }
 
-export interface VodkaProfilePreview {
+export interface VkProfilePreview {
   found: boolean
   autoDetected: boolean
   sourceDir: string
@@ -370,7 +494,7 @@ export interface VodkaProfilePreview {
   detectedOptionsSummary: string
 }
 
-export interface VodkaImportReport {
+export interface VkImportReport {
   filesCopied: number
   backupPath: string
   importedSections: string[]
@@ -417,4 +541,17 @@ export interface TequilaImportReport {
   backupPath: string
   importedSections: string[]
   config: Config
+}
+
+export interface ReportEntry {
+  name: string
+  size: number
+}
+
+export interface ProblemReport {
+  name: string
+  size: number
+  files: ReportEntry[]
+  sessions: (number | null)[]
+  summary: string
 }

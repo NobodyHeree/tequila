@@ -26,25 +26,35 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[path = "panel.rs"]
 mod panel_tests;
 
-/// The panel's size: off, simple (FPS, frame time, 1% low), or full.
+/// The panel's size: off, mini (the thin [`super::minibar`]), simple (the small card), or full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
-    Simple = 1,
-    Full = 2,
+    Mini = 1,
+    Simple = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
-            1 => Size::Simple,
-            2 => Size::Full,
-            _ => Size::Off,
+        if super::minibar::wanted() && !super::legacy_menu_forced() {
+            match n % 4 {
+                1 => Size::Mini,
+                2 => Size::Simple,
+                3 => Size::Full,
+                _ => Size::Off,
+            }
+        } else {
+            match n % 3 {
+                1 => Size::Simple,
+                2 => Size::Full,
+                _ => Size::Off,
+            }
         }
     }
 }
 
-/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
+/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Mini -> Simple -> Full -> Off);
 /// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -55,37 +65,73 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" | "simple" => Size::Simple,
-        _ => Size::Full,
-    };
-    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
+    let _ = TOGGLES.compare_exchange(UNREAD, start(), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Whether the panel shows (simple or full).
+/// What the environment says of the start, as presses of F9.
+fn start() -> u32 {
+    let has_mini = super::minibar::wanted() && !super::legacy_menu_forced();
+    match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => 0,
+        "mini" => 1,
+        "small" | "simple" => if has_mini { 2 } else { 1 },
+        _ => if has_mini { 3 } else { 2 },
+    }
+}
+
+/// How large the panel is now.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Shows the panel at `size`, or hides it, as so many presses of F9 would. (Without the strip the small card stands in for it.)
+pub fn set_size(size: Size) {
+    let size = if size == Size::Mini && !(0..4).any(|n| Size::of(n) == size) { Size::Simple } else { size };
+    let now = toggles();
+    if let Some(presses @ 1..) = (0..4).find(|&n| Size::of(now.wrapping_add(n)) == size) {
+        press(presses);
+    }
+}
+
+/// Back to the size the environment says the panel starts at. Before it was ever asked for that is what happens anyway.
+pub fn reset_size() {
+    if TOGGLES.load(Ordering::Acquire) != UNREAD {
+        set_size(Size::of(start()));
+    }
+}
+
+/// Whether what shows at `size` is the thin strip.
+fn is_mini(size: Size) -> bool {
+    size == Size::Mini && super::minibar::wanted() && !super::legacy_menu_forced()
+}
+
+/// Whether the panel shows (mini, simple or full).
 pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
 /// Whether the panel as it shows now names `d`: problems, the simple one only
-/// those of memory.
+/// those of memory. The strip has no room for words: the advisor's own alert says them.
 pub(super) fn names(d: &super::advisor::Diagnosis) -> bool {
     match Size::of(toggles()) {
-        Size::Off => false,
+        Size::Off | Size::Mini => false,
         Size::Simple => d.is_memory(),
         Size::Full => d.is_problem(),
     }
 }
 
-/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
+/// Cycles the performance overlay: Off -> mini bar -> small card -> Full -> Off.
 pub fn toggle() {
+    press(1);
+}
+
+fn press(times: u32) {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let mut held = sampler::lock();
-    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let next = TOGGLES.fetch_add(times, Ordering::AcqRel).wrapping_add(times);
     match Size::of(next) {
         Size::Off => {
             *held = None;
@@ -94,8 +140,8 @@ pub fn toggle() {
             LATEST_RATE.store(0, Ordering::Relaxed);
             super::hide_corner();
         }
-        Size::Simple | Size::Full => {
-            // Preserve collected frame history when switching Simple -> Full
+        Size::Mini | Size::Simple | Size::Full => {
+            // Preserve collected frame history when switching Mini -> Simple -> Full
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
                 s.switch_session(next);
@@ -203,6 +249,25 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
 }
 
 type CpuPercentages = (f32, f32, Option<f32>);
+
+/// The parts of `total`, the time of all the PC's logical processors, that this
+/// process had and that were not idle, in percent. Time alone: processors that
+/// run above or below their base clock meanwhile change nothing, so the figure
+/// compares with an earlier one, another PC's and other programs'.
+fn cpu_shares(process: u64, idle: u64, total: u64) -> Option<(f32, f32)> {
+    let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+    (total > 0).then(|| (pct(process), pct(total.saturating_sub(idle))))
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_shares_are_busy_time_of_all_the_time_there_was() {
+    assert_eq!(cpu_shares(200, 600, 1000), Some((20.0, 40.0)));
+    assert_eq!(cpu_shares(1000, 0, 1000), Some((100.0, 100.0)));
+    // Counted one after the other: a part can come out a little more than the whole.
+    assert_eq!(cpu_shares(1001, 1001, 1000), Some((100.0, 0.0)));
+    assert_eq!(cpu_shares(0, 0, 0), None);
+}
 
 /// CPU use over the last second or more: this process's and the whole PC's,
 /// in percent of all the PC's logical processors, and the busiest thread of
@@ -316,16 +381,15 @@ fn cpu_percent() -> Option<CpuPercentages> {
             let total = now.total.saturating_sub(before.total);
             let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
             let threads = threads();
-            if total > 0 {
-                let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
-                let process = now.process.saturating_sub(before.process);
-                let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+            let idle = now.idle.saturating_sub(before.idle);
+            let process = now.process.saturating_sub(before.process);
+            if let Some((own, pc)) = cpu_shares(process, idle, total) {
                 let busiest = threads
                     .iter()
                     .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
                     .max();
                 let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
-                last.1 = Some((pct(process), pct(busy), one_core));
+                last.1 = Some((own, pc, one_core));
             }
             last.0 = Some(now);
             last.2 = threads;
@@ -436,7 +500,7 @@ mod sampler {
     };
     use super::super::{
         Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone,
-        legacy_menu_forced, mark_shown, prepare_corner, prepare_corner_tequila,
+        legacy_menu_forced, mark_shown, minibar, prepare_corner, prepare_corner_tequila,
     };
     use crate::console::Console;
     use crate::hostmem::{self, NoPoolHint, Place, Pool};
@@ -498,6 +562,8 @@ mod sampler {
         stalls: StallFilter,
         /// The host's draws so far at the last frame.
         drawn: u64,
+        /// The draws of the last presents, newest first.
+        draws: [u64; 8],
     }
 
     impl Sampler {
@@ -514,6 +580,7 @@ mod sampler {
                 lows_ms: 0.0,
                 stalls: StallFilter::default(),
                 drawn: crate::draw::drawn(),
+                draws: [0; 8],
             }
         }
 
@@ -549,6 +616,7 @@ mod sampler {
             self.lows_ms = from.lows_ms;
             self.stalls = from.stalls;
             self.drawn = from.drawn;
+            self.draws = from.draws;
         }
     }
 
@@ -645,6 +713,8 @@ mod sampler {
     fn draw_panels() {
         let mut legacy_panel: Option<(u32, Panel)> = None;
         let mut tequila_snap: Option<(u32, PerfSnapshot)> = None;
+        // What the strip that is up says, and for which output.
+        let mut strip: Option<(u32, CornerOutput, minibar::Key)> = None;
         loop {
             let (session, output, figures) = {
                 let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -673,6 +743,14 @@ mod sampler {
                     if *made_for != session {
                         return None;
                     }
+                    let says = (snap.mode == HudMode::Mini).then(|| (session, out, minibar::key(snap)));
+                    if says.is_some() && says == strip {
+                        let up = WORK.lock().unwrap_or_else(|e| e.into_inner()).drawn.clone();
+                        if up.is_some() {
+                            return up;
+                        }
+                    }
+                    strip = says;
                     prepare_corner_tequila(snap, out)
                 }
             }));
@@ -728,7 +806,11 @@ mod sampler {
                 s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
             let drawn = crate::draw::drawn();
-            let draws = drawn.checked_sub(s.drawn);
+            // In the native version the draws are counted by another thread than the one that presents: a present may come before its frame's draws
+            // are counted, and the next one sees both. Few draws over eight presents is a loading screen; none at a single one is not.
+            s.draws.rotate_right(1);
+            s.draws[0] = drawn.saturating_sub(s.drawn);
+            let draws = s.draws.iter().copied().max();
             s.drawn = drawn;
             s.note_low(now, ms, draws);
         } else {
@@ -1022,7 +1104,7 @@ mod sampler {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             let limiter = super::super::advisor::panel_diagnosis();
-            if Size::of(self.toggles) == Size::Simple {
+            if matches!(Size::of(self.toggles), Size::Mini | Size::Simple) {
                 if let Some([one, _, _]) = super::frame_lows(self.lows.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
@@ -1032,7 +1114,7 @@ mod sampler {
                 if let Some(d) = limiter.filter(|d| d.is_memory()) {
                     limiter_rows(&mut rows, &d);
                 }
-                return Panel { columns: COLUMNS, rows };
+                return Panel { columns: COLUMNS, rows, tabs: Vec::new(), active_tab: 0 };
             }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
@@ -1122,7 +1204,7 @@ mod sampler {
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
-            Panel { columns: COLUMNS, rows }
+            Panel { columns: COLUMNS, rows, tabs: Vec::new(), active_tab: 0 }
         }
 
         /// Builds a structured Tequila F9 [`PerfSnapshot`] off-present on the
@@ -1131,6 +1213,7 @@ mod sampler {
         fn snapshot(&self) -> PerfSnapshot {
             let mode = match Size::of(self.toggles) {
                 Size::Full => HudMode::Full,
+                size if super::is_mini(size) => HudMode::Mini,
                 _ => HudMode::Simple,
             };
 
@@ -1241,7 +1324,7 @@ mod sampler {
             };
 
             // RAM & VRAM.
-            let (ram_used_gb, ram_free_gb) = if mode == HudMode::Full {
+            let (ram_used_gb, ram_free_gb) = if mode != HudMode::Simple {
                 (
                     Some(gb(crate::host::private_resident()) as f32),
                     crate::host::available_physical_ram().map(|b| gb(b) as f32),
@@ -1566,6 +1649,7 @@ mod sampler {
                 },
                 Diagnosis::LowMemory { left: 1 << 30, shared: true },
                 Diagnosis::CompilingShaders { left: u64::MAX },
+                Diagnosis::IdleSaver { cap: 5 },
                 Diagnosis::FrameCap { cap: 240 },
                 Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering },
                 Diagnosis::CpuBound { busy: 54.0, frame_generation: false },
@@ -1622,6 +1706,14 @@ mod sampler {
         }
 
         #[test]
+        fn f9_goes_from_nothing_to_the_strip_to_small_to_all_and_back() {
+            let cycle: Vec<_> = (0..9).map(Size::of).collect();
+            use Size::{Full, Mini, Off, Simple};
+            assert_eq!(cycle, [Off, Mini, Simple, Full, Off, Mini, Simple, Full, Off]);
+            assert_eq!([Off, Mini, Simple, Full].map(super::super::is_mini), [false, true, false, false]);
+        }
+
+        #[test]
         fn tequila_snapshot_captures_headline_rate_lows_jitter_and_mode() {
             let t0 = Instant::now();
             let mut s = Sampler::new(Size::Full as u32, t0);
@@ -1643,11 +1735,16 @@ mod sampler {
             assert!(snap.low_1pct_ms.unwrap() >= 20.0);
             assert_eq!(snap.frame_times_ms.len(), 150);
 
+            s.switch_session(Size::Mini as u32);
+            let mini = s.snapshot();
+            assert_eq!(mini.mode, HudMode::Mini);
+            assert!(mini.framewarp.is_none());
+            assert!(mini.ram_used_gb.is_some());
+
             s.switch_session(Size::Simple as u32);
             let simple = s.snapshot();
             assert_eq!(simple.mode, HudMode::Simple);
             assert!(simple.framewarp.is_none());
-            assert!(simple.ram_used_gb.is_none());
         }
     }
 }

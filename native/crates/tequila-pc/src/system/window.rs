@@ -10,7 +10,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -30,6 +31,8 @@ static BEGINS_WHOLE: AtomicBool = AtomicBool::new(true);
 /// It covers its screen; which that is, and where that lay when the window was put over it.
 static WHOLE: AtomicBool = AtomicBool::new(false);
 static SCREEN: Mutex<(isize, [i32; 4])> = Mutex::new((0, [0; 4]));
+/// The same screen's dimensions, read together on the present thread.
+static SCREEN_SIZE: AtomicU64 = AtomicU64::new(0);
 /// It has black beside it, and it stands above the taskbar while the game is in front ([`bars`]).
 static BARS: AtomicBool = AtomicBool::new(false);
 static ABOVE_ALL: AtomicBool = AtomicBool::new(false);
@@ -140,16 +143,80 @@ fn screen(of: HWND, otherwise: u32) -> (HMONITOR, RECT, RECT) {
     }
 }
 
+/// A screen there is, as they are counted off.
+#[derive(Clone, Copy)]
+struct Listed {
+    monitor: HMONITOR,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    primary: bool,
+}
+
+/// The number of the screen asked for, counted from 1. Anything else (`default`, nothing, 0, a word) asks for none.
+fn screen_number(value: &str) -> Option<usize> {
+    value.trim().parse().ok().filter(|&number| number > 0)
+}
+
+/// The order the numbers go in, which is the launcher's: the primary screen first, then from the left, then from the top.
+fn count_off(screens: &mut [Listed]) {
+    screens.sort_by_key(|s| (!s.primary, s.rc_monitor.left, s.rc_monitor.top));
+}
+
+/// The screen with that number, if there is one.
+fn numbered(screens: &[Listed], number: usize) -> Option<&Listed> {
+    screens.get(number.checked_sub(1)?)
+}
+
+/// (One screen of those there are, into the list `into` points to.)
+unsafe extern "system" fn list_one(monitor: HMONITOR, _: HDC, _: *mut RECT, into: LPARAM) -> i32 {
+    // SAFETY: `into` is the list of the one who asks, who waits; the answer goes into a structure that says its size.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
+            let primary = info.dwFlags & MONITORINFOF_PRIMARY != 0;
+            (*(into as *mut Vec<Listed>)).push(Listed { monitor, rc_monitor: info.rcMonitor, rc_work: info.rcWork, primary });
+        }
+    }
+    1
+}
+
+fn screens() -> Vec<Listed> {
+    let mut screens: Vec<Listed> = Vec::new();
+    // SAFETY: the list outlives the call, and only it writes there meanwhile.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(list_one), (&raw mut screens) as LPARAM) };
+    count_off(&mut screens);
+    screens
+}
+
+/// The screen the window comes on: the one `LARP_DISPLAY` numbers, or else the primary one.
+fn first_screen() -> (HMONITOR, RECT, RECT) {
+    if let Some(number) = std::env::var("LARP_DISPLAY").ok().and_then(|value| screen_number(&value)) {
+        let screens = screens();
+        if let Some(s) = numbered(&screens, number) {
+            tracing::info!("window: on screen {number} of {}", screens.len());
+            return (s.monitor, s.rc_monitor, s.rc_work);
+        }
+        tracing::warn!("window: screen {number} was asked for and there are {}: the primary one instead", screens.len());
+    }
+    screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY)
+}
+
 fn picture() -> [i32; 2] {
     let packed = PICTURE.load(Acquire);
     [(packed >> 32) as i32, packed as u32 as i32]
 }
 
 fn ordinary_place(of: HWND) -> RECT {
+    ordinary_on(&screen(of, MONITOR_DEFAULTTOPRIMARY).2)
+}
+
+/// [`ordinary_place`] in what the taskbar leaves of a screen.
+fn ordinary_on(work: &RECT) -> RECT {
     let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain question.
     unsafe { AdjustWindowRectEx(&mut frame, ORDINARY, 0, 0) };
-    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, size(&frame))
+    place(picture(), work, size(&frame))
 }
 
 fn move_to(window: HWND, r: &RECT, more: SET_WINDOW_POS_FLAGS) {
@@ -164,12 +231,21 @@ fn its_screen(window: HWND) -> (isize, [i32; 4]) {
     (monitor as isize, [r.left, r.top, r.right, r.bottom])
 }
 
+fn screen_size([left, top, right, bottom]: [i32; 4]) -> u64 {
+    ((right - left).max(0) as u64) << 32 | (bottom - top).max(0) as u64
+}
+
+fn remember_screen(on: (isize, [i32; 4])) {
+    *lock(&SCREEN) = on;
+    SCREEN_SIZE.store(screen_size(on.1), Release);
+}
+
 /// Lets it cover the screen it is on, or as much of that as its pictures' shape has room for.
 fn cover(window: HWND, more: SET_WINDOW_POS_FLAGS) {
     let on = its_screen(window);
     let lies = bars::lies(on.1, picture());
     // (Before it moves: that brings messages which ask for it.)
-    *lock(&SCREEN) = on;
+    remember_screen(on);
     BARS.store(lies.bars, Release);
     let was_above = ABOVE_ALL.swap(lies.above_all, Release);
     let [left, top, right, bottom] = lies.at;
@@ -244,9 +320,14 @@ extern "system" fn create(
     instance: *mut c_void,
     _own: *const c_void,
 ) -> HWND {
+    // (What of ours has to go in front of a title watcher goes in now.)
+    // (First the mods that stood aside for it, then the pause menu's in front of all.)
+    crate::mods::title_watch::lookup::rejoin();
+    crate::achievements::pause::window_coming();
     shows(crate::render::meant_for([width as u32, height as u32]));
     let whole = BEGINS_WHOLE.load(Acquire);
-    let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
+    let (_, all, work) = first_screen();
+    let at = if whole { all } else { ordinary_on(&work) };
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
@@ -254,7 +335,7 @@ extern "system" fn create(
     let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
     if !window.is_null() {
         WHOLE.store(whole, Release);
-        *lock(&SCREEN) = its_screen(window);
+        remember_screen(its_screen(window));
         WINDOW.store(window as isize, Release);
         super::comfort::dress(window);
         super::iconed(window);
@@ -297,8 +378,6 @@ enum Wish {
 
 /// In what comes with a key: it was down already.
 const STILL_DOWN: isize = 1 << 30;
-/// The key for looking through the eyes of the person played.
-const F7: usize = 0x76;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
@@ -331,7 +410,12 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             return Some(0);
         }
         Some(Wish::Change) => {
-            change(window, !WHOLE.load(Acquire));
+            let whole = !WHOLE.load(Acquire);
+            change(window, whole);
+            // (`LARP_ALT_ENTER_KEEP=0`: it counts until the game ends, and the menus do not hear of it.)
+            if super::reads::enabled("LARP_ALT_ENTER_KEEP") {
+                crate::panels::f1::alt_enter_switched(whole);
+            }
             return Some(0);
         }
         Some(Wish::Nothing) => return Some(0),
@@ -354,7 +438,7 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
     }
-    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 {
+    if message == WM_KEYDOWN && lparam & STILL_DOWN == 0 && crate::panels::is_first_person_key(wparam, lparam) {
         crate::settings::change_first_person();
     }
     if let Some(answer) = MESSAGES.get().and_then(|messages| messages(window, message, wparam, lparam)) {
@@ -388,6 +472,8 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
                 cover(window, SWP_NOACTIVATE);
             }
         }
+        // An ordinary window can move between screens without ever calling `cover`.
+        WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE if !whole => remember_screen(its_screen(window)),
         // Windows holds this thread for as long as somebody moves an ordinary window or pulls at its edge. Meanwhile it says that it goes on.
         // SAFETY: plain calls for the game's window, on its own thread.
         WM_ENTERSIZEMOVE => _ = unsafe { SetTimer(window, HELD, 1000, None) },
@@ -434,9 +520,19 @@ pub(crate) fn shows([width, height]: [u32; 2]) {
 }
 
 /// Whether pictures of this size are larger than its screen. (Windows then has to make them smaller itself.)
-pub(crate) fn larger_than_screen([width, height]: [u32; 2]) -> bool {
+pub(crate) fn larger_than_screen(picture: [u32; 2]) -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
     let Some(window) = ours() else { return false };
-    let [w, h] = size(&screen(window, MONITOR_DEFAULTTONEAREST).1).map(|n| n.max(0) as u32);
+    let packed = if *CACHE.get_or_init(|| super::reads::enabled("LARP_PC_WINDOW_OPT")) {
+        SCREEN_SIZE.load(Acquire)
+    } else {
+        screen_size(its_screen(window).1)
+    };
+    larger(picture, packed)
+}
+
+fn larger([width, height]: [u32; 2], packed: u64) -> bool {
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
     w > 0 && h > 0 && (width > w || height > h)
 }
 
@@ -446,6 +542,15 @@ mod tests {
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn compares_both_dimensions_of_a_screen_at_any_origin() {
+        let packed = screen_size([-1920, -200, 0, 880]);
+        assert!(!larger([1920, 1080], packed));
+        assert!(larger([1921, 720], packed));
+        assert!(larger([1280, 1081], packed));
+        assert!(!larger([1920, 1080], screen_size([0; 4])));
     }
 
     #[test]
@@ -466,6 +571,32 @@ mod tests {
         let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
         assert!(on_a_screen(&rect(all.left + 10, all.top + 10, all.left + 700, all.top + 500)));
         assert!(!on_a_screen(&rect(-30_000, -30_000, -29_000, -29_500)));
+    }
+
+    #[test]
+    fn a_screen_is_asked_for_by_its_number() {
+        assert_eq!(screen_number("1"), Some(1));
+        assert_eq!(screen_number(" 2 "), Some(2));
+        for none in ["default", "", "0", "-1", "1.5", "two"] {
+            assert_eq!(screen_number(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn screens_count_from_the_primary_one_then_from_the_left_and_the_top() {
+        let listed = |id: usize, left, top, primary| {
+            let at = rect(left, top, left + 1920, top + 1080);
+            Listed { monitor: id as HMONITOR, rc_monitor: at, rc_work: at, primary }
+        };
+        let mut screens = [listed(1, 1920, 0, false), listed(2, -1920, 1080, false), listed(3, 0, 0, true), listed(4, -1920, 0, false)];
+        count_off(&mut screens);
+        assert_eq!(screens.map(|s| s.monitor as usize), [3, 4, 2, 1]);
+        assert_eq!(numbered(&screens, 1).map(|s| s.monitor as usize), Some(3));
+        assert_eq!(numbered(&screens, 4).map(|s| s.monitor as usize), Some(1));
+        // Not there (any more), or no number at all: none, and the primary one is taken.
+        assert!(numbered(&screens, 5).is_none());
+        assert!(numbered(&screens, 0).is_none());
+        assert!(numbered(&[], 1).is_none());
     }
 
     #[test]

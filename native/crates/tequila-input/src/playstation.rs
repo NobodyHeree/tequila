@@ -170,6 +170,9 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// [`present`] at startup and updated dynamically by the HID scan/reader
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a DualSense (not DualShock 4) is open now; gates PS5 haptic-only
+/// feel hooks that suppress Xbox rumble tracks on pads without voice-coil actuators.
+static CONNECTED_DUALSENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
@@ -378,7 +381,7 @@ fn side_intensity(row: TriggerRow) -> Intensity {
 /// [`set_trigger_strength`]. None while another program's window is in front.
 pub(super) fn triggers() -> Triggers {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire)
-        || !crate::frame::focused()
+        || !crate::frame::pads_focused()
         || !crate::Feedback::current().enabled()
         || !enabled()
     {
@@ -391,11 +394,18 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    let raw = lock_triggers(&HOOKED);
+    let raw = off_the_map(lock_triggers(&HOOKED), crate::mouselook::map_active());
     Triggers {
         left: crate::ps5_trigger::scale_encoded(raw.left, side_intensity(TriggerRow::L2)),
         right: crate::ps5_trigger::scale_encoded(raw.right, side_intensity(TriggerRow::R2)),
     }
+}
+
+/// No trigger effect while the title's map is open: the triggers zoom it, and the
+/// title leaves the last gun's or pedal's effect on them. The effect is kept, so
+/// it is back when the map closes.
+fn off_the_map(effects: Triggers, map_open: bool) -> Triggers {
+    if map_open { Triggers::default() } else { effects }
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -447,6 +457,7 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     use std::sync::atomic::Ordering;
 
     CONNECTED_NOW.store(present(), Ordering::Release);
+    CONNECTED_DUALSENSE.store(dualsense_present(), Ordering::Release);
     if !hooks_enabled() && !xbox_led::enabled() {
         tracing::debug!("adaptive triggers: disabled (LARP_DS_TRIGGERS=0 or LARP_DUALSENSE=0)");
         return;
@@ -458,7 +469,22 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     // SAFETY: the slot is in the mapped image's read-only data; the original is known before it is replaced.
     let placed = unsafe { larp_loader::patch(base + APPLY_SLOT_RVA, &original.to_le_bytes(), &ours.to_le_bytes()) };
     if let Err(error) = placed {
-        tracing::warn!(%error, "adaptive triggers: none, the pad apply slot is not as expected");
+        let slot = base + APPLY_SLOT_RVA;
+        let actual = if APPLY_SLOT_RVA + 8 <= size {
+            // SAFETY: inside the mapped image bounds checked above.
+            let raw = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+            format!("{raw:#x}")
+        } else {
+            "out-of-bounds".to_owned()
+        };
+        tracing::warn!(
+            %error,
+            slot = format_args!("{slot:#x}"),
+            expected = format_args!("{original:#x}"),
+            actual = %actual,
+            base = format_args!("{base:#x}"),
+            "adaptive triggers: none, the pad apply slot is not as expected"
+        );
         return;
     }
     if !hooks_enabled() {
@@ -650,7 +676,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (0, 0x80, Y), // triangle
     (1, 0x01, LEFT_SHOULDER),
     (1, 0x02, RIGHT_SHOULDER),
-    (1, 0x10, CREATE), // create: not the game's View (`crate::hotkeys`)
+    (1, 0x10, CREATE), // create: the game's View only when pressed alone (`crate::create_tap`)
     (1, 0x20, MENU), // options
     (1, 0x40, LEFT_STICK),
     (1, 0x80, RIGHT_STICK),
@@ -782,7 +808,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -1118,7 +1144,7 @@ pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
     report.get(at).is_some_and(|status| status & 0x01 != 0)
 }
 
-pub(super) use host::{BluetoothHaptics, dualsense_transport, hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{BluetoothHaptics, Ds4Stream, dualsense_transport, hid_paths, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1164,12 +1190,25 @@ pub(super) fn connected() -> bool {
     CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether a DualSense (or DualSense Edge) is open now; false when only a DualShock 4 is open.
+pub(super) fn dualsense_connected() -> bool {
+    CONNECTED_DUALSENSE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
 /// connected, read from the HID device paths alone, without opening one:
 /// the prompts begin as PlayStation's when it is (unless `LARP_PROMPTS=xbox`).
 /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
 pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+}
+
+/// Whether a DualSense (or DualSense Edge) is present on HID at startup.
+pub(super) fn dualsense_present() -> bool {
+    mode() != Mode::Off
+        && hid_paths()
+            .iter()
+            .any(|path| in_path(&String::from_utf16_lossy(path)) == Some(Sony::DualSense))
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -1215,7 +1254,7 @@ mod host {
 
     use crate::feedback::Motors;
     use super::{
-        AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
+        AudioPath, CONNECTED_DUALSENSE, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
         apply_split_click, audio_path, clear_effects, dongle_empty, effect_off, enabled,
         headphones_in, lightbar, mac, output_report, parse, raw_clicks, release_report,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
@@ -1262,6 +1301,8 @@ mod host {
         /// Whether this pad is a Bluetooth DualSense with an output report
         /// (eligible for `0x32` Bluetooth haptics / `0x35` speaker streaming).
         bluetooth_dualsense: bool,
+        /// Whether this pad can be sent the sound stream of [`crate::ds4_audio`].
+        ds4_stream: bool,
         /// Latest headphone-jack detect bit read from the pad's input report.
         headphones: Arc<AtomicBool>,
     }
@@ -1372,6 +1413,7 @@ mod host {
     pub(in super::super) fn stop_rumble() -> bool {
         RELEASING.store(true, Ordering::Release);
         CONNECTED_NOW.store(false, Ordering::Release);
+        CONNECTED_DUALSENSE.store(false, Ordering::Release);
         wake_scan();
         sync_active_hooks();
         clear_effects();
@@ -1416,7 +1458,9 @@ mod host {
             let spoke = pads.iter().any(|pad| pad.id == id && pad.state.is_some());
             pads.retain(|pad| pad.id != id);
             let any = !pads.is_empty();
+            let any_ds = pads.iter().any(|pad| pad.wired_dualsense || pad.bluetooth_dualsense);
             CONNECTED_NOW.store(any, Ordering::Release);
+            CONNECTED_DUALSENSE.store(any_ds, Ordering::Release);
             RELEASED.notify_all();
             (any, spoke)
         };
@@ -1439,11 +1483,13 @@ mod host {
     pub(super) fn clear_pads_for_test() {
         lock().clear();
         CONNECTED_NOW.store(false, Ordering::Release);
+        CONNECTED_DUALSENSE.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
     pub(super) fn insert_transport_test_pad(id: u64, wired: bool, bluetooth: bool) {
-        lock().push(Pad {
+        let mut pads = lock();
+        pads.push(Pad {
             id,
             handle: 0,
             path: Vec::new(),
@@ -1454,9 +1500,12 @@ mod host {
             releasing: false,
             wired_dualsense: wired,
             bluetooth_dualsense: bluetooth,
+            ds4_stream: false,
             headphones: Arc::new(AtomicBool::new(false)),
         });
+        let any_ds = pads.iter().any(|pad| pad.wired_dualsense || pad.bluetooth_dualsense);
         CONNECTED_NOW.store(true, Ordering::Release);
+        CONNECTED_DUALSENSE.store(any_ds, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1472,6 +1521,7 @@ mod host {
             releasing,
             wired_dualsense: false,
             bluetooth_dualsense: false,
+            ds4_stream: false,
             headphones: Arc::new(AtomicBool::new(false)),
         });
         CONNECTED_NOW.store(true, Ordering::Release);
@@ -1496,6 +1546,7 @@ mod host {
             releasing: false,
             wired_dualsense: false,
             bluetooth_dualsense: false,
+            ds4_stream: false,
             headphones: Arc::new(AtomicBool::new(false)),
         };
         let t0 = Instant::now();
@@ -1919,6 +1970,76 @@ mod host {
         }
     }
 
+    /// Connection id of the DualShock 4 whose audio a [`Ds4Stream`] wants on, or `u64::MAX`.
+    static DS4_STREAM_PAD: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// Whether that pad's reader has told it so.
+    static DS4_ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// A Bluetooth DualShock 4's own write handle for the sound stream. While
+    /// this lives the pad's reader keeps the pad's audio on.
+    pub(in super::super) struct Ds4Stream {
+        id: u64,
+        handle: HANDLE,
+        event: HANDLE,
+        length: usize,
+    }
+
+    impl Ds4Stream {
+        /// The first open DualShock 4 that takes the stream, but not `except`.
+        pub(in super::super) fn open(except: Option<u64>) -> Option<Self> {
+            if RELEASING.load(Ordering::Acquire) {
+                return None;
+            }
+            let (id, path) = lock()
+                .iter()
+                .find(|pad| pad.ds4_stream && !pad.releasing && Some(pad.id) != except)
+                .map(|pad| (pad.id, pad.path.clone()))?;
+            let (handle, reports, _, _) = open(&path)?;
+            // SAFETY: unnamed manual-reset event; no security attributes.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                // SAFETY: opened above; not handed out.
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            DS4_ARMED.store(false, Ordering::Release);
+            DS4_STREAM_PAD.store(id, Ordering::Release);
+            Some(Self { id, handle, event, length: reports.output })
+        }
+
+        pub(in super::super) fn id(&self) -> u64 {
+            self.id
+        }
+
+        pub(in super::super) fn length(&self) -> usize {
+            self.length
+        }
+
+        pub(in super::super) fn armed(&self) -> bool {
+            DS4_ARMED.load(Ordering::Acquire)
+        }
+
+        pub(in super::super) fn send(&self, report: &[u8]) -> bool {
+            write(self.handle, self.event, report)
+        }
+
+        pub(in super::super) fn connected(&self) -> bool {
+            !RELEASING.load(Ordering::Acquire)
+                && lock().iter().any(|pad| pad.id == self.id && !pad.releasing)
+        }
+    }
+
+    impl Drop for Ds4Stream {
+        fn drop(&mut self) {
+            DS4_STREAM_PAD.store(u64::MAX, Ordering::Release);
+            // SAFETY: owned exclusively by this struct.
+            unsafe {
+                CloseHandle(self.event);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
     /// Opens the pads not open yet, each with a reader thread.
     fn scan() {
         if RELEASING.load(Ordering::Acquire) {
@@ -2001,6 +2122,12 @@ mod host {
                             bluetooth_dualsense: pad == Sony::DualSense
                                 && bluetooth
                                 && reports.output > 0,
+                            ds4_stream: crate::ds4_audio::takes_stream(
+                                pad == Sony::DualShock4,
+                                dongle,
+                                bluetooth,
+                                reports.output,
+                            ),
                             headphones: Arc::new(AtomicBool::new(false)),
                         });
                         id
@@ -2023,6 +2150,9 @@ mod host {
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+            if pad == Sony::DualSense {
+                CONNECTED_DUALSENSE.store(true, Ordering::Release);
+            }
             sync_active_hooks();
             crate::haptics::on_playstation_connected();
             if !was_connected && enabled() {
@@ -2043,7 +2173,11 @@ mod host {
         // If a paired-but-asleep Bluetooth pad was listed at startup without
         // answering, keep `CONNECTED_NOW` synced to actually open pads so Xbox
         // controllers keep their stock rumble curve while no PS pad is awake.
-        let any_open = !lock().is_empty();
+        let (any_open, any_ds) = {
+            let pads = lock();
+            (!pads.is_empty(), pads.iter().any(|pad| pad.wired_dualsense || pad.bluetooth_dualsense))
+        };
+        CONNECTED_DUALSENSE.store(any_ds, Ordering::Release);
         if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
             sync_active_hooks();
         }
@@ -2111,6 +2245,7 @@ mod host {
             .unwrap_or_default();
         let mut headphones = false;
         let is_dualsense = kind == Sony::DualSense;
+        let mut ds4_audio = crate::ds4_audio::Arming::default();
         let mut write_failed = false;
         // A report that did not go out: all of it is said again, after a pause.
         let (mut again, mut not_before, mut pause) = (false, Instant::now(), AGAIN);
@@ -2165,7 +2300,15 @@ mod host {
             let mut failed = sending == Sending::Failed;
             if on_its_way && sending == Sending::Free {
                 (on_its_way, pause) = (false, AGAIN);
+                ds4_audio.arrived();
             }
+            // Only the stream's own pad, and only while there is a stream.
+            let wanted_audio = if !is_dualsense && DS4_STREAM_PAD.load(Ordering::Acquire) == id {
+                DS4_ARMED.store(ds4_audio.armed(), Ordering::Release);
+                crate::ds4_audio::route()
+            } else {
+                None
+            };
             // While one is on its way the newest is kept for the report after
             // it: this runs again at the pad's next input report.
             if !failed
@@ -2174,6 +2317,7 @@ mod host {
                 || need_lightbar
                 || need_path
                 || need_mode
+                || ds4_audio.due(wanted_audio)
                 || again)
                 && Instant::now() >= not_before
                 && sending != Sending::Busy
@@ -2209,6 +2353,7 @@ mod host {
                         }
                     );
                 }
+                ds4_audio.add(&mut report, wanted_audio);
                 on_its_way = output.start(report);
                 failed = !on_its_way;
             }
@@ -2217,6 +2362,7 @@ mod host {
                 pause = (pause * 2).min(Duration::from_secs(1));
                 sent_triggers = Triggers { left: [0xFF; 11], right: [0xFF; 11] };
                 sent_path = None;
+                ds4_audio.failed();
                 (sent_lightbar, light_again) = (told_lightbar, true);
             }
             if failed && !write_failed && !RELEASING.load(Ordering::Acquire) {
@@ -2320,6 +2466,7 @@ mod host {
                         if out.click_as_menu {
                             apply_split_click(&mut state, create_held && crate::hotkeys::create_is_select());
                         }
+                        crate::menumouse::touch_map(out.map_pan, out.map_zoom);
                         if out.clear_pulse {
                             pulse_update = Some(None);
                         }
@@ -2351,6 +2498,9 @@ mod host {
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
                 if is_dualsense {
                     with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
+                }
+                if ds4_audio.on() {
+                    ds4_audio.add(&mut report, None);
                 }
                 let _ = write(handle, wrote, &report);
             }
@@ -2515,6 +2665,15 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_open_map_releases_the_last_trigger_effect_and_gives_it_back() {
+        let gun = Triggers { left: [0; 11], right: zone_effect(0x26, 5, 40) };
+        let on_map = off_the_map(gun, true);
+        assert_eq!(on_map, Triggers::default());
+        assert_eq!(resolve_trigger_transition(gun, on_map).right, effect_off());
+        assert_eq!(off_the_map(gun, false), gun);
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};
@@ -3433,4 +3592,32 @@ fn one_trigger_has_its_own_strength_or_that_of_both() {
     assert_eq!(now(), [Intensity::Strong, Intensity::Medium]);
     set_trigger_strength(R2, "same");
     assert_eq!(now(), [Intensity::Strong; 2]);
+}
+
+#[test]
+fn dualsense_connected_excludes_dualshock4_only_sessions() {
+    if !crate::alone(
+        concat!(module_path!(), "::dualsense_connected_excludes_dualshock4_only_sessions"),
+        &[],
+    ) {
+        return;
+    }
+    host::clear_pads_for_test();
+    assert!(!connected());
+    assert!(!dualsense_connected());
+    // DualShock 4 connected (neither wired_dualsense nor bluetooth_dualsense).
+    host::insert_transport_test_pad(7001, false, false);
+    assert!(connected());
+    assert!(!dualsense_connected());
+    // DualSense added alongside DS4.
+    host::insert_transport_test_pad(7002, true, false);
+    assert!(connected());
+    assert!(dualsense_connected());
+    // DualSense disconnects, leaving only DualShock 4.
+    host::on_pad_disconnected(7002);
+    assert!(connected());
+    assert!(!dualsense_connected());
+    host::on_pad_disconnected(7001);
+    assert!(!connected());
+    assert!(!dualsense_connected());
 }

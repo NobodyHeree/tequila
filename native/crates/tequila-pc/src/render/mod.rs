@@ -18,11 +18,16 @@
 //! * [`dlss`]: NVIDIA's upscaler in the place of the engine's. [`generate`], [`dlssg`]: pictures between the engine's frames. [`streamline`]: NVIDIA's
 //!   library that makes and shows them by itself, with Reflex.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`asked`]: what its processor can read of what the card wrote, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
-//!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
+//!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
+//!   [`broken`]: those its compiler crashes on.
+mod ab;
 mod ahead;
 mod asked;
 pub mod bindings;
+mod broken;
+mod budget_news;
 pub(crate) mod buffers;
+pub(crate) mod busy;
 mod cached;
 pub(crate) mod canvas;
 mod capture;
@@ -35,14 +40,20 @@ mod cpubound;
 mod crash;
 pub(crate) mod cvv;
 mod driver;
+mod driver_cache_eh;
 mod driver_profile;
+pub(crate) mod startup_profiles;
 pub(crate) mod created;
 pub mod desc;
+mod detile_eh;
+mod desc_eh;
 pub(crate) mod dlss;
 mod dlss_inputs;
+mod dlss_resets;
 pub(crate) mod neural;
 mod neural_direct;
 mod dlssg;
+mod eh_repairs;
 mod guard;
 mod nvidia_files;
 mod device;
@@ -51,6 +62,7 @@ pub mod joined;
 pub mod pack;
 pub mod pipelines;
 pub mod plan;
+pub mod pt;
 pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
@@ -63,7 +75,9 @@ pub(crate) mod facts;
 mod fast;
 mod field;
 pub(crate) mod figures;
+mod filling;
 mod finished;
+mod gbuffer_fast;
 pub mod generate;
 mod given_back;
 pub(crate) mod files;
@@ -72,20 +86,36 @@ mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
 mod fsrfg;
-pub(crate) mod handles;
+mod gaps;
+#[path = "handles.rs"]
+mod handle_api;
+// Keep the file identity at the two ends of a streamed handle's lifetime.
+pub(crate) mod handles {
+    pub(crate) use super::handle_api::*;
+    pub(crate) use super::views::fade::{hand_out, release};
+}
 pub(crate) mod hdr;
+mod hdr_hooks;
+mod hitch_chain;
 mod hooks;
+pub use hooks::{handset_geometry, handset_texture};
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
+mod kin;
 pub(crate) mod light;
 mod layouts;
+mod list_bias;
 mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+mod long_noise;
 pub(crate) mod mapper;
+#[path = "mod_reaper.rs"]
+mod reaper;
 mod meshtrim;
 mod met;
+mod no_drop_once;
 mod objects;
 mod overlap;
 mod on256;
@@ -102,33 +132,48 @@ pub(crate) mod sharpen;
 mod sheet;
 mod shelf;
 pub(crate) mod places;
+mod preload;
 mod prepare;
+pub(crate) mod pressure;
 pub(crate) mod refresh;
 pub(crate) mod programs;
 pub(crate) mod raw;
 mod raw_shadows;
 mod raw_title;
 pub(crate) mod rays;
+mod rays_warm;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
 mod rings;
+pub(crate) mod antilag;
 pub(crate) mod reflex;
 pub(crate) mod records;
 mod renewed;
+mod residency_priority;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
+mod scenes;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
 mod sides;
 mod start;
 mod stock;
+pub(crate) mod strayed;
 pub(crate) mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;
-pub(crate) mod textures;
+mod tex_fast_eh;
+#[path = "textures.rs"]
+mod textures_impl;
+pub(crate) mod textures {
+    pub(crate) use super::textures_impl::*;
+    // Only files_card imports the size cache. Targets keep their own implementation.
+    pub(super) use super::tex_fast_eh::AllocationSizes;
+}
 mod theirs;
 mod mip_bias;
 pub mod upscaler;
@@ -136,11 +181,13 @@ mod tickhold;
 mod xefg;
 mod xess;
 mod tokens;
+mod trail;
 mod trial;
 mod turns;
 mod unlock;
 pub(crate) mod views;
 mod vblanks;
+mod vram_tune_eh;
 mod waits;
 pub(crate) mod warp;
 mod work;
@@ -150,14 +197,31 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+#[cfg(test)]
+mod space_cost;
 
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
-pub use start::{Places, install};
+pub use start::Places;
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.
 pub fn card() -> Result<(), String> {
-    card::make().map_err(|e| format!("PC renderer: {e}"))
+    let made = card::make().map_err(|e| format!("PC renderer: {e}"));
+    driver_cache_eh::settled();
+    made
+}
+
+/// Replaces the engine's graphics functions ([`start::install`]), and then how it fills the tables its passes share ([`desc_eh`]).
+///
+/// # Safety
+/// As [`start::install`].
+pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe {
+        start::install(base, places)?;
+        desc_eh::install(base);
+    }
+    Ok(())
 }
 
 /// The player's card: so many-th of [`cards`], from 1 (none: Windows' choice). Before [`card`].
@@ -229,8 +293,18 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+/// Whether rays find anything in this run: what the player chose and the card can do, settled when it is asked first.
+pub(crate) fn finds_with_rays() -> bool {
+    light::rays()
+}
+
 pub(crate) fn is_nvidia() -> bool {
     card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
+}
+
+/// By what the card says of itself (`false` while none is chosen, and for one that another library passes off as NVIDIA's).
+pub(crate) fn is_radeon() -> bool {
+    card::radeon().is_some()
 }
 
 /// The card runs programs that trace rays (`true` while none is chosen).
@@ -251,6 +325,16 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// Whether the card's memory is short, or some of it was refused lately.
 pub(crate) fn card_memory_short() -> bool {
     card::short()
+}
+
+pub(crate) fn card_memory_pressure() -> (bool, bool) {
+    match limit::pressure() { limit::Pressure::Normal => (false, false), limit::Pressure::Small => (true, false), limit::Pressure::Tight => (false, true) }
+}
+
+/// Free local VRAM bytes from the last frame-end sample (`None` when unknown or refused).
+pub(crate) fn card_memory_headroom() -> Option<u64> {
+    let [used, room] = card::seen();
+    (room != 0).then(|| room.saturating_sub(used))
 }
 
 /// The card's name.

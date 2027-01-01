@@ -85,6 +85,7 @@ static bool _81760;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "sun_leaf_alpha.hlsli"
 ByteAddressBuffer view_strides : register(t255, space1);
 cbuffer _60_62 : register(b0, space0)
 {
@@ -187,7 +188,10 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
     ByteAddressBuffer materials = heap_ByteAddressBuffer(views.materials.x);
     uint2 header = materials.Load2(record);
     if ((header.y & 32u) == 0u)
-        return (header.x & 7u) == 3u;
+    {
+        sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace());
+        return sun_leaf_commits((header.x & 7u) == 3u, views.materials.x, record, _68);
+    }
 
     uint instanceID = rq.CandidateInstanceID();
     uint instance = ((instanceID >> 10u) & 8191u) * 68u + views.instances.y;
@@ -224,10 +228,17 @@ void comp_main()
     uint _137 = _136.x;
     uint _138 = _136.y;
     uint _139 = _136.z;
+#ifdef LARP_PC_SHADOW_TILE
+    // As in fb515ca9, let only the first active lane fetch the packed
+    // tile. Broadcast the one word before splitting its two bytes and flags.
+    uint tile = 0u;
+    if (WaveIsFirstLane())
+#else
     uint _231;
     uint _232;
     uint _233;
     if (WaveIsFirstLane())
+#endif
     {
         uint _151 = table_lists.Load(rt_table_offset(_101 + 448u));
         bool _153 = (_151 >> 31u) != 0u;
@@ -237,7 +248,11 @@ void comp_main()
         uint _202 = rt_view_shift(_191);
         uint _204 = (asuint(asfloat(heap_ByteAddressBuffer(_158).Load<uint>((min((_153 ? (_151 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0))) & 31u) << 3u;
         uint _205 = _204 + _202;
-        uint _220 = asuint(heap_RWBuffer_float4(min(table_lists.Load(rt_table_offset(_133 + 1920u)), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_192).Load<uint>((min(((_205 < _202) ? _204 : _205), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x);
+        uint packedTile = asuint(heap_RWBuffer_float4(min(table_lists.Load(rt_table_offset(_133 + 1920u)), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_192).Load<uint>((min(((_205 < _202) ? _204 : _205), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x);
+#ifdef LARP_PC_SHADOW_TILE
+        tile = packedTile;
+#else
+        uint _220 = packedTile;
         _231 = (_220 >> 16u) & 65535u;
         _232 = ((_220 >> 8u) & 255u) << 4u;
         _233 = (_220 & 255u) << 4u;
@@ -247,6 +262,7 @@ void comp_main()
         _231 = 0u;
         _232 = 0u;
         _233 = 0u;
+#endif
     }
     uint _238 = table_lists.Load(_109);
     uint _246 = rt_view_shift(_238);
@@ -259,15 +275,25 @@ void comp_main()
     float _270 = _267.y;
     float _271 = _267.z;
     float _272 = _267.w;
+#ifdef LARP_PC_SHADOW_TILE
+    tile = WaveReadLaneFirst(tile);
+    uint _276 = (tile & 255u) << 4u;
+    uint _277 = ((tile >> 8u) & 255u) << 4u;
+#else
     uint _276 = WaveReadLaneFirst(_233);
     uint _277 = WaveReadLaneFirst(_232);
+#endif
     uint _278 = _276 + (((_87 << 3u) & 8u) + (_95 % 8u));
     uint _279 = _277 + (((_87 << 1u) & 12u) + ((_95 / 8u) % 4u));
     float _280 = float(_278);
     uint _281 = asuint(_280);
     float _282 = float(_279);
     uint _283 = asuint(_282);
+#ifdef LARP_PC_SHADOW_TILE
+    uint _284 = tile >> 16u;
+#else
     uint _284 = WaveReadLaneFirst(_231);
+#endif
     if ((_280 < _268) && (_282 < _270))
     {
         uint _292 = rt_table_offset(_101 + 352u);
@@ -8075,7 +8101,7 @@ if (rq.Proceed())
                                         uint _84186;
                                         if (countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _26379)))).x) != 0u)
                                         {
-                                            _84186 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (((countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_13200 ? false : _26379))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _84186 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (((countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_13200 ? false : _26379))))).x) != 0u) ? 0u : 1u) != 0u))))) ? SUN_LEAF_MARK : 0u;
                                         }
                                         else
                                         {
@@ -15853,7 +15879,7 @@ if (rq.Proceed())
                                         uint _83214;
                                         if (countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _52096)))).x) != 0u)
                                         {
-                                            _83214 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (((countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_38933 ? false : _52096))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _83214 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (((countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_38933 ? false : _52096))))).x) != 0u) ? 0u : 1u) != 0u))))) ? SUN_LEAF_MARK : 0u;
                                         }
                                         else
                                         {
@@ -23614,7 +23640,7 @@ if (rq.Proceed())
                                     uint _82229;
                                     if (countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _77760)))).x) != 0u)
                                     {
-                                        _82229 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (((countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_64617 ? false : _77760))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _82229 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (((countbits(WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_64617 ? false : _77760))))).x) != 0u) ? 0u : 1u) != 0u))))) ? SUN_LEAF_MARK : 0u;
                                     }
                                     else
                                     {
