@@ -3,8 +3,8 @@
 //! This runs it over the launcher's shaders and reads its report.
 //!
 //! `psobench.exe` lies beside the launcher, with the compiler it loads (`dxcompiler.dll`, `dxil.dll`) and the
-//! shader sources in `psobench-shaders`: a release ships all of it (scripts/build-release.ps1), since its
-//! `shader-replace` holds compiled shaders only. Both steps run without a console window, in a folder of the
+//! shader sources in `psobench-shaders`: a release ships all of it (scripts/build-release.ps1), since it has
+//! the sources nowhere else. Both steps run without a console window, in a folder of the
 //! user's that can always be written to (`workplace`), which is emptied of the last test first:
 //!
 //! ```text

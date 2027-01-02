@@ -202,7 +202,7 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml fork_tests | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { throw "The fork's tests of the updater failed: nothing is built or published." }
           $passed = @(Select-String -LiteralPath $log -Pattern '^test updater::fork_tests::\S+ \.\.\. ok$').Count
-          if ($passed -lt 4) { throw "Only $passed of the fork's tests of the updater ran (updater_fork_tests.rs): nothing is built or published." }
+          if ($passed -lt 5) { throw "Only $passed of the fork's tests of the updater ran (updater_fork_tests.rs): nothing is built or published." }
 
       # D3D12\ is not in the repository. The package is the one the launcher downloads for a player, so its address
       # is read from there; build-release.ps1 checks the SHA-256 of the DLL.

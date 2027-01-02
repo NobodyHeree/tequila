@@ -109,6 +109,7 @@ Section "Uninstall"
   RMDir "$INSTDIR\shader-replace"
   RMDir "$INSTDIR\scripts"
   RMDir "$INSTDIR\licenses"
+  RMDir "$INSTDIR\tools"
   RMDir "$INSTDIR"
 
   ; Clean registry entries

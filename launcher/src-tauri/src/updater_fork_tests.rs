@@ -55,6 +55,11 @@ fn updates_come_from_the_forks_releases_and_from_nowhere_else() {
             );
         }
 
+        // The Release notes page finds no files to install behind a page of theirs (`release_files`).
+        for allowed in [false, true] {
+            assert_eq!(release_files(&format!("https://github.com/{theirs}/releases/tag/v1.0.0"), allowed), None, "{theirs}");
+        }
+
         // And the version menu lists none of them: their files are not the fork's.
         let list = serde_json::from_value(serde_json::json!([release(theirs, "v99.0.0")])).unwrap();
         assert!(filter_releases(MAIN, list, "0.7.2", false).is_empty(), "{theirs}");
@@ -88,6 +93,10 @@ fn a_tag_that_ends_in_the_edition_is_a_release_of_the_version_before_it() {
     let (version, source) = validate_release_request(TAG, &zip, &sums, false).unwrap();
     assert_eq!((version.as_str(), source), ("99.1.2-amd-edition", MAIN));
 
+    // So it is from the Release notes page, which knows the release by its page.
+    let files = release_files(&format!("{base}/tag/{TAG}"), false).unwrap();
+    assert_eq!((files.tag(), files.asset_url.as_str(), files.checksums_url.as_str()), (TAG, zip.as_str(), sums.as_str()));
+
     // The repository's name is the fork's in any case, and the tag comes back as it is.
     for path in ["NobodyHeree/tequila", "nobodyheree/Tequila"] {
         let url = format!("https://github.com/{path}/releases/tag/v0.7.2-amd-edition");
@@ -104,6 +113,21 @@ fn a_tag_that_ends_in_the_edition_is_a_release_of_the_version_before_it() {
         assert!(!is_newer("0.0.0", tag), "{tag}");
     }
     assert!(!experimental_tag(TAG));
+}
+
+#[test]
+fn what_an_older_launcher_left_out_comes_from_the_forks_own_release() {
+    // A launcher up to 1.1.0 leaves out the files of 2.0.0 it does not know, and this one gets them
+    // from the release it came from (`complete_release`). Only the fork has that release, under the
+    // tag with the edition: without it the files would be asked for at v2.0.0 here, and never come.
+    let tag = own_release_tag();
+    assert_eq!(tag, format!("v{CURRENT_VERSION}-amd-edition"));
+    assert_eq!(sources(true), [MAIN]);
+    let base = format!("https://github.com/{}/releases/download/{tag}", MAIN.repo);
+    assert!(trusted_release_asset_url(MAIN, &tag, ASSET_NAME, &format!("{base}/{ASSET_NAME}")));
+    assert!(trusted_release_asset_url(MAIN, &tag, CHECKSUMS_NAME, &format!("{base}/{CHECKSUMS_NAME}")));
+    // It is this very version: neither an update nor a way back.
+    assert_eq!(parse_semver(&tag), parse_semver(CURRENT_VERSION));
 }
 
 #[test]
