@@ -97,6 +97,11 @@ struct Row {
     status: String,
     #[serde(default)]
     ms: Option<f64>,
+    /// What psobench says of it in one line. Of a crash or a hang this is all it says: the module at fault, the time
+    /// waited for.
+    #[serde(default)]
+    detail: String,
+    /// The whole of it, where there is more than that line.
     #[serde(default)]
     message: Option<String>,
 }
@@ -140,7 +145,7 @@ fn summarize(report: Report) -> Diagnostic {
         .into_iter()
         .filter(|row| !matches!(row.status.as_str(), "ok" | "skipped"))
         .map(|row| Failure {
-            message: row.message.as_deref().and_then(first_line),
+            message: row.message.as_deref().and_then(first_line).or_else(|| first_line(&row.detail)),
             name: row.name,
             kind: row.kind,
             status: row.status,
@@ -567,6 +572,27 @@ mod tests {
         assert_eq!(failed, ["refused", "lost", "crashed", "hung", "setup", "new"]);
         assert_eq!(some.failures[0].name, "p1");
         assert_eq!(some.failures[0].message.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_crash_and_a_hang_are_told_by_their_detail() {
+        // As psobench writes them: what happened is in `detail`, and there is no `message`.
+        let text = r#"{"results":[
+            {"name":"a","kind":"calcul","status":"crashed","signature":"crashed:C0000005:amdxc64.dll","ms":null,
+             "detail":"0xC0000005 (violation d'accès) dans amdxc64.dll+0x1A2B3C","message":null,"job":"a\\job.json"},
+            {"name":"b","kind":"calcul","status":"hung","signature":"hung","ms":null,
+             "detail":"aucune réponse après 60 s, processus arrêté","message":null,"job":"b\\job.json"},
+            {"name":"c","kind":"graphique","status":"refused","signature":"refused:80070057","ms":0.4,
+             "detail":"E_INVALIDARG (0x80070057) refus","message":"E_INVALIDARG (0x80070057) refus\nla suite","job":null},
+            {"name":"d","kind":"calcul","status":"crashed","signature":"crashed:C0000409","ms":null,"detail":"","job":null}
+        ]}"#;
+        let failures = summarize(serde_json::from_str(text).unwrap()).failures;
+        let said: Vec<Option<&str>> = failures.iter().map(|failure| failure.message.as_deref()).collect();
+        assert_eq!(said[0], Some("0xC0000005 (violation d'accès) dans amdxc64.dll+0x1A2B3C"));
+        assert_eq!(said[1], Some("aucune réponse après 60 s, processus arrêté"));
+        // Where there is a message, its first line is still what is shown.
+        assert_eq!(said[2], Some("E_INVALIDARG (0x80070057) refus"));
+        assert_eq!(said[3], None);
     }
 
     #[test]

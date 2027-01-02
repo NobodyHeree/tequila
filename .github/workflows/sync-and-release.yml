@@ -26,7 +26,7 @@ env:
   # The shader test of the launcher's PC Setup page, and the DirectX Shader Compiler release it was built with
   # (the three values of psobench's own ci.yml): the licences that are packaged with its two DLLs come from there.
   PSOBENCH_REPO: NobodyHeree/psobench
-  PSOBENCH_TAG: v0.1.0
+  PSOBENCH_TAG: v0.2.0
   DXC_TAG: v1.10.2611
   DXC_ZIP: dxc_2026_11_26.zip
   DXC_SHA256: C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113
