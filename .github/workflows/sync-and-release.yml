@@ -1,97 +1,300 @@
-﻿name: Sync Upstream & Build AMD Edition
+﻿# Keeps the AMD edition level with upstream. Every night, and when somebody starts it (Actions, "Sync Upstream & Build
+# AMD Edition", Run workflow): if upstream has a release that this fork has none of, its tag is merged into amd-edition,
+# the package is built from the result, and only then is the branch pushed and the release published, as
+# <upstream tag>-amd-edition. That is the tag the launcher's updater looks for (launcher/src-tauri/src/updater.rs).
+#
+# A merge that needs a decision stops the run and lists the files: nothing is pushed, nothing is published. Merge the
+# tag on a PC, push amd-edition, and the next run builds and publishes it.
+name: Sync Upstream & Build AMD Edition
 
 on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
+env:
+  UPSTREAM: recompdev/tequila
+  BRANCH: amd-edition
+  EDITION: amd-edition
+  # The shader test of the launcher's PC Setup page, and the DirectX Shader Compiler release it was built with
+  # (the three values of psobench's own ci.yml): the licences that are packaged with its two DLLs come from there.
+  PSOBENCH_REPO: NobodyHeree/psobench
+  PSOBENCH_TAG: v0.1.0
+  DXC_TAG: v1.10.2611
+  DXC_ZIP: dxc_2026_11_26.zip
+  DXC_SHA256: C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113
+
 jobs:
-  sync-and-release:
+  check:
+    name: Look for a new upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.look.outputs.build }}
+      upstream_tag: ${{ steps.look.outputs.upstream_tag }}
+      tag: ${{ steps.look.outputs.tag }}
+    steps:
+      - name: Compare upstream's newest release with this fork's
+        id: look
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The newest vX.Y.Z by its number, not by its date. Release candidates and test builds are left out.
+          tags=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" 'v*')
+          newest=$(sed 's#.*refs/tags/##' <<<"$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          if [ -z "$newest" ]; then
+            echo "::error::$UPSTREAM has no tag like v1.2.3."
+            exit 1
+          fi
+          target="$newest-$EDITION"
+          # Only "there is none" starts a build: an answer that failed for another reason stops the run.
+          if found=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$target" --jq .html_url 2>&1); then
+            build=false
+            echo "Upstream's newest release is $newest, and $target is published already: nothing to do. $found" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif grep -q 'HTTP 404' <<<"$found"; then
+            build=true
+            echo "Upstream released $newest: building $target." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Could not ask GitHub for the release $target: $found"
+            exit 1
+          fi
+          {
+            echo "build=$build"
+            echo "upstream_tag=$newest"
+            echo "tag=$target"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Merge, build and publish
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: windows-latest
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+      RELEASE_TAG: ${{ needs.check.outputs.tag }}
     steps:
       - name: Checkout amd-edition
         uses: actions/checkout@v4
         with:
-          ref: amd-edition
+          ref: ${{ env.BRANCH }}
           fetch-depth: 0
+          # GitHub lets the run's own token push no change to a workflow file, and upstream has workflows of its own.
+          # With a personal token in the secret SYNC_TOKEN (contents and workflows, read and write) such a merge is
+          # pushed as any other; without it, it is refused below, before the build.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
 
-      - name: Check upstream tags
-        id: check
+      - name: Merge the upstream tag
+        id: merge
+        shell: pwsh
+        env:
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # (A command of git that fails does not stop a PowerShell script by itself: each exit code is read.)
+          function Stop-Run([string]$Title, [string[]]$Lines) {
+            $Lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Write-Host "::error title=$Title::$($Lines[0])"
+            exit 1
+          }
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          $upstream = "https://github.com/$env:UPSTREAM.git"
+          git fetch --no-tags --quiet $upstream "refs/tags/$env:UPSTREAM_TAG"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch $env:UPSTREAM_TAG from $env:UPSTREAM." }
+          $theirs = git rev-parse --verify --quiet 'FETCH_HEAD^{commit}'
+          if ($LASTEXITCODE -ne 0 -or -not $theirs) { throw "$env:UPSTREAM_TAG of $env:UPSTREAM is not a commit." }
+
+          $before = git rev-parse HEAD
+          git merge --no-ff --no-edit -m "chore: merge upstream $env:UPSTREAM_TAG into $env:BRANCH" $theirs
+          if ($LASTEXITCODE -ne 0) {
+            $files = @(git diff --name-only --diff-filter=U)
+            git rev-parse --verify --quiet MERGE_HEAD | Out-Null
+            if ($LASTEXITCODE -eq 0) { git merge --abort }
+            $fence = '```'
+            Stop-Run "Upstream $env:UPSTREAM_TAG needs a merge by hand" (@(
+                "Upstream $env:UPSTREAM_TAG does not merge into $env:BRANCH by itself: $($files.Count) file(s) changed on both sides. Nothing was pushed or published."
+                ''
+              ) + @($files | ForEach-Object { "- ``$_``" }) + @(
+                ''
+                "Merge it on a PC and push. The next run builds and publishes $env:RELEASE_TAG."
+                ''
+                $fence
+                "git fetch $upstream refs/tags/$env:UPSTREAM_TAG"
+                'git merge FETCH_HEAD'
+                "git push origin $env:BRANCH"
+                $fence
+              ))
+          }
+          $after = git rev-parse HEAD
+          $merged = $after -ne $before
+
+          if ($merged) {
+            $workflows = @(@(git diff --name-only $before $after -- .github/workflows) +
+              @(git log --format= --name-only "$before..$after" -- .github/workflows) | Where-Object { $_ } | Sort-Object -Unique)
+            if ($workflows -and $env:HAS_SYNC_TOKEN -ne 'true') {
+              Stop-Run "Upstream $env:UPSTREAM_TAG changes workflow files" (@(
+                  "Upstream $env:UPSTREAM_TAG merges cleanly, but it changes workflow files, which a run may not push with its own token. Nothing was pushed or published."
+                  ''
+                ) + @($workflows | ForEach-Object { "- ``$_``" }) + @(
+                  ''
+                  "Either merge the tag on a PC and push $env:BRANCH, or add a personal token (contents and workflows, read and write) as the secret SYNC_TOKEN and run this again."
+                ))
+            }
+            # Every file as a fresh checkout of the merge has it. A rule that .gitattributes gained in the merge
+            # (eol=lf: the shader cache's identity depends on it) does not reach the files the merge left alone.
+            git rm -r --cached --quiet .
+            if ($LASTEXITCODE -ne 0) { throw 'Could not empty the index.' }
+            git reset --hard --quiet
+            if ($LASTEXITCODE -ne 0) { throw 'Could not check the merge out again.' }
+          }
+          "merged=$("$merged".ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "$env:BRANCH is at $after ($(if ($merged) { "merged $env:UPSTREAM_TAG" } else { "$env:UPSTREAM_TAG was merged already" }))."
+
+      # As upstream's own release workflow does, and for the same reason: the launcher reads its own version to know
+      # whether a release is newer, so a package is always of the version of its tag. Nothing of it is committed.
+      - name: Set the version
         shell: pwsh
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@https://github.com"
-          $upUrl = "https://github." + "com/recompdev/tequila.git"
-          git remote add upstream $upUrl
-          git fetch upstream --tags
-          $latestTag = (git tag --sort=-creatordate | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
-          if (-not $latestTag) {
-            echo "should_build=false" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          $targetTag = "$latestTag-amd-edition"
-          $exists = gh release view $targetTag --repo ${{ github.repository }} 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $targetTag already exists."
-            echo "should_build=false" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          git merge upstream/main --no-edit
-          git push origin amd-edition
-          echo "should_build=true" >> $env:GITHUB_OUTPUT
-          echo "tag=$targetTag" >> $env:GITHUB_OUTPUT
-          echo "base_tag=$latestTag" >> $env:GITHUB_OUTPUT
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          python scripts/set-version.py $env:UPSTREAM_TAG
+          if ($LASTEXITCODE -ne 0) { throw "scripts/set-version.py failed with exit code $LASTEXITCODE." }
 
-      - name: Setup Node & pnpm
-        if: steps.check.outputs.should_build == 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install pnpm
-        if: steps.check.outputs.should_build == 'true'
-        run: corepack enable && corepack prepare pnpm@latest --activate
-
-      - name: Setup Rust MSVC
-        if: steps.check.outputs.should_build == 'true'
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Download psobench & DXC
-        if: steps.check.outputs.should_build == 'true'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # A merge that nobody looked at is about to be published to every launcher of this fork: the fork's own tests of
+      # the updater (updater_fork_tests.rs) say whether it still takes its updates here and nowhere else. Before the
+      # long build, and never with no test run: a merge that lost them stops here too.
+      - name: Check that the launcher still updates from this fork alone
+        shell: pwsh
+        working-directory: launcher
+        env:
+          COREPACK_ENABLE_AUTO_PIN: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # (The launcher does not compile without its web UI.)
+          pnpm install --frozen-lockfile --config.strict-dep-builds=false
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE." }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm run build failed with exit code $LASTEXITCODE." }
+          $log = Join-Path $env:RUNNER_TEMP 'fork-tests.log'
+          cargo test --locked --manifest-path src-tauri/Cargo.toml fork_tests | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw "The fork's tests of the updater failed: nothing is built or published." }
+          $passed = @(Select-String -LiteralPath $log -Pattern '^test updater::fork_tests::\S+ \.\.\. ok$').Count
+          if ($passed -lt 4) { throw "Only $passed of the fork's tests of the updater ran (updater_fork_tests.rs): nothing is built or published." }
+
+      # D3D12\ is not in the repository. The package is the one the launcher downloads for a player, so its address
+      # is read from there; build-release.ps1 checks the SHA-256 of the DLL.
+      - name: Download the DirectX 12 Agility SDK
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64" -Force | Out-Null
-          gh release download v0.1.0 --repo NobodyHeree/psobench --pattern "psobench-win64.zip" --dir $env:RUNNER_TEMP
-          Expand-Archive "$env:RUNNER_TEMP\psobench-win64.zip" -DestinationPath "$env:RUNNER_TEMP\psobench" -Force
-          Copy-Item "$env:RUNNER_TEMP\psobench\dxcompiler.dll" "$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64\" -Force
-          Copy-Item "$env:RUNNER_TEMP\psobench\dxil.dll" "$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64\" -Force
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          $ErrorActionPreference = 'Stop'
+          $source = Get-Content -Raw 'launcher\src-tauri\src\runtimes.rs'
+          $url = [regex]::Match($source, 'https://api\.nuget\.org/v3-flatcontainer/microsoft\.direct3d\.d3d12/[0-9.]+/microsoft\.direct3d\.d3d12\.[0-9.]+\.nupkg').Value
+          if (-not $url) { throw 'launcher/src-tauri/src/runtimes.rs no longer names the NuGet package of the Agility SDK.' }
+          $nupkg = Join-Path $env:RUNNER_TEMP 'agility.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'agility'
+          Invoke-WebRequest -Uri $url -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $extract -Force
+          New-Item -ItemType Directory -Force -Path 'D3D12' | Out-Null
+          Copy-Item -Force (Join-Path $extract 'build\native\bin\x64\D3D12Core.dll') 'D3D12\D3D12Core.dll'
+          Copy-Item -Force (Join-Path $extract 'LICENSE.txt') 'D3D12\LICENSE.txt'
 
-      - name: Build release package
-        if: steps.check.outputs.should_build == 'true'
+      - name: Unpack the list of pipelines
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $list = Join-Path $env:RUNNER_TEMP 'render.pipelines'
+          $packed = [IO.File]::OpenRead((Join-Path $env:GITHUB_WORKSPACE '.github\native-pipelines.gz'))
+          try {
+            $unzip = [IO.Compression.GZipStream]::new($packed, [IO.Compression.CompressionMode]::Decompress)
+            $file = [IO.File]::Create($list)
+            try { $unzip.CopyTo($file) } finally { $file.Dispose(); $unzip.Dispose() }
+          } finally { $packed.Dispose() }
+          "TEQUILA_NATIVE_LIST=$list" >> $env:GITHUB_ENV
+
+      - name: Download psobench and the licences of its compiler
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = Join-Path $env:RUNNER_TEMP 'psobench'
+          $dxc = Join-Path $env:RUNNER_TEMP 'dxc'
+          gh release download $env:PSOBENCH_TAG --repo $env:PSOBENCH_REPO --pattern 'psobench-win64.zip' --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Could not download psobench $env:PSOBENCH_TAG." }
+          Expand-Archive -LiteralPath (Join-Path $env:RUNNER_TEMP 'psobench-win64.zip') -DestinationPath $tool -Force
+
+          gh release download $env:DXC_TAG --repo microsoft/DirectXShaderCompiler --pattern $env:DXC_ZIP --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Could not download $env:DXC_ZIP." }
+          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ZIP
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:DXC_SHA256) { throw "Unexpected SHA-256 for ${env:DXC_ZIP}: $hash" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dxc -Force
+
+          # The licences are packaged with the two DLLs psobench brings: they must be the ones of this release.
+          foreach ($name in 'dxcompiler.dll', 'dxil.dll') {
+            $ours = (Get-FileHash -LiteralPath (Join-Path $tool $name) -Algorithm SHA256).Hash
+            $theirs = (Get-FileHash -LiteralPath (Join-Path $dxc "bin\x64\$name") -Algorithm SHA256).Hash
+            if ($ours -ne $theirs) {
+              throw "The $name of psobench $env:PSOBENCH_TAG is not the one of DirectXShaderCompiler $env:DXC_TAG. Set DXC_TAG, DXC_ZIP and DXC_SHA256 to the release psobench was built with."
+            }
+          }
+          # (build-release.ps1 looks for them beside the DLLs, and takes LICENCE for LICENSE.)
+          $licences = @(Get-ChildItem -LiteralPath $dxc -File | Where-Object Name -Match '^LICEN[CS]E-(LLVM|MS|MIT)\.txt$')
+          if ($licences.Count -ne 3) { throw "Expected three licence files in ${env:DXC_ZIP}, found: $($licences.Name -join ', ')." }
+          $licences | Copy-Item -Destination $tool -Force
+
+      # In Windows PowerShell, the shell this script's whole build is run in on a PC. -AllowDirty is for the version
+      # set above, as in upstream's release workflow; D3D12\ is ignored by git.
+      - name: Build the release package
         shell: powershell
         run: |
-          $env:Path += ";C:\Program Files\LLVM\bin;$env:RUNNER_TEMP\psobench\tools\dxc\bin\x64"
-          .\scripts\build-release.ps1 -SkipInstaller -Psobench "$env:RUNNER_TEMP\psobench"
+          $ErrorActionPreference = 'Stop'
+          .\scripts\build-release.ps1 -AllowDirty -SkipInstaller -Psobench (Join-Path $env:RUNNER_TEMP 'psobench')
+          foreach ($file in 'dist\tequila-win64.zip', 'dist\SHA256SUMS.txt') {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "The build left no $file." }
+          }
 
-      - name: Publish GitHub Release
-        if: steps.check.outputs.should_build == 'true'
+      # Last, so that a build that fails leaves the branch and the releases as they were.
+      - name: Push the merge and publish the release
         shell: pwsh
-        run: |
-          $tag = "${{ steps.check.outputs.tag }}"
-          $base = "${{ steps.check.outputs.base_tag }}"
-          gh release create $tag .\dist\tequila-win64.zip .\dist\SHA256SUMS.txt `
-            --repo ${{ github.repository }} `
-            --target amd-edition `
-            --title "Tequila $base - Powered by E (alias 3x3)" `
-            --notes "Automated build synced with upstream $base, featuring Powered by E (alias 3x3) branding, fork-only self-updater, and integrated psobench D3D12 shader diagnostic."
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse HEAD
+          if ($env:MERGED -eq 'true') {
+            git push origin "HEAD:refs/heads/$env:BRANCH"
+            if ($LASTEXITCODE -ne 0) { throw "Could not push the merge to $env:BRANCH: nothing was published. If the branch moved during the build, run this again." }
+          }
+          gh release create $env:RELEASE_TAG 'dist\tequila-win64.zip' 'dist\SHA256SUMS.txt' `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $commit `
+            --latest `
+            --title "Tequila $env:UPSTREAM_TAG - Powered by E (alias 3x3)" `
+            --notes "Automated build synced with upstream $env:UPSTREAM_TAG, featuring Powered by E (alias 3x3) branding, fork-only self-updater, and integrated psobench D3D12 shader diagnostic."
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }
+          "Published $env:RELEASE_TAG from $commit." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
